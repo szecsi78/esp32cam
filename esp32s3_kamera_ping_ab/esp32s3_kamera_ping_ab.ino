@@ -84,7 +84,7 @@ camera_config_t cameraConfig() {
   camera.pin_pclk = 13;
   camera.ledc_channel = LEDC_CHANNEL_0;
   camera.ledc_timer = LEDC_TIMER_0;
-  camera.xclk_freq_hz = 20000000;
+  camera.xclk_freq_hz = 16000000;
   camera.pixel_format = PIXFORMAT_JPEG;
   const bool hasPsram = psramFound();
   camera.frame_size = FRAMESIZE_QVGA;
@@ -111,7 +111,7 @@ void toggleCamera() {
   const esp_err_t error = esp_camera_init(&camera);
   if (error == ESP_OK) {
     cameraOn.store(true);
-    Serial.println("[CAM] ON");
+    Serial.printf("[CAM] ON | XCLK: %lu Hz\n", (unsigned long)camera.xclk_freq_hz);
   } else {
     Serial.printf("[CAM] Start failed: %s\n", esp_err_to_name(error));
   }
