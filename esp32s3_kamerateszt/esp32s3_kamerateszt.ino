@@ -3,6 +3,8 @@
 #include "esp_http_server.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "lwip/ip_addr.h"
+#include "ping/ping_sock.h"
 #include <atomic>
 
 const char* wifiName = "WIFI_NEVE";
@@ -80,9 +82,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v5</title>
+<title>ESP32-S3 kamerateszt v6</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v5 · 320 × 240</p>
+<p>Diagnosztika v6 · 320 × 240</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -221,6 +223,56 @@ esp_err_t startServer() {
   return error;
 }
 
+constexpr uint32_t pingIntervalMs = 2000;
+constexpr uint32_t pingTimeoutMs = 1000;
+
+void onPingSuccess(esp_ping_handle_t session, void*) {
+  uint32_t roundTripMs = 0;
+  esp_ping_get_profile(session, ESP_PING_PROF_TIMEGAP,
+                       &roundTripMs, sizeof(roundTripMs));
+  Serial.printf("[%lu ms] PING OK: %lu ms | RSSI: %ld dBm\n",
+                (unsigned long)millis(), (unsigned long)roundTripMs,
+                (long)WiFi.RSSI());
+}
+
+void onPingTimeout(esp_ping_handle_t, void*) {
+  const auto status = WiFi.status();
+  Serial.printf("[%lu ms] PING TIMEOUT: %lu ms | Wi-Fi status: %d",
+                (unsigned long)millis(), (unsigned long)pingTimeoutMs, (int)status);
+  if (status == WL_CONNECTED) {
+    Serial.printf(" | RSSI: %ld dBm", (long)WiFi.RSSI());
+  }
+  Serial.println();
+}
+
+void startGatewayPing(const IPAddress& gateway) {
+  const String gatewayText = gateway.toString();
+  esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+  if (!ipaddr_aton(gatewayText.c_str(), &config.target_addr)) {
+    Serial.println("Hibas atjarocim.");
+    return;
+  }
+  config.count = ESP_PING_COUNT_INFINITE;
+  config.interval_ms = pingIntervalMs;
+  config.timeout_ms = pingTimeoutMs;
+
+  esp_ping_callbacks_t callbacks = {};
+  callbacks.on_ping_success = onPingSuccess;
+  callbacks.on_ping_timeout = onPingTimeout;
+
+  esp_ping_handle_t pingSession = nullptr;
+  esp_err_t error = esp_ping_new_session(&config, &callbacks, &pingSession);
+  if (error == ESP_OK) {
+    error = esp_ping_start(pingSession);
+    if (error == ESP_OK) {
+      Serial.printf("Ping cel: %s\n", gatewayText.c_str());
+      return;
+    }
+    esp_ping_delete_session(pingSession);
+  }
+  Serial.printf("Ping inditasi hiba: %s\n", esp_err_to_name(error));
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -243,11 +295,12 @@ void setup() {
   phase.store(WIFI_CONNECT);
   WiFi.mode(WIFI_STA);
   const bool sleepDisabled = WiFi.setSleep(false);
-  Serial.printf("[BOOT] diagnostics=v5 wifi_sleep_disabled=%s\n",
+  Serial.printf("[BOOT] diagnostics=v6 wifi_sleep_disabled=%s\n",
                 sleepDisabled ? "yes" : "no");
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiName, wifiPassword);
   while (WiFi.status() != WL_CONNECTED) delay(250);
+  startGatewayPing(WiFi.gatewayIP());
 
   phase.store(IDLE);
   error = startServer();
