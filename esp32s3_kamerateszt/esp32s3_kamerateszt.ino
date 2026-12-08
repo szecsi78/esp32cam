@@ -2,6 +2,7 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include <atomic>
 
 const char* wifiName = "WIFI_NEVE";
@@ -20,17 +21,25 @@ std::atomic<uint32_t> phase{STARTUP};
 std::atomic<uint32_t> framesSent{0};
 std::atomic<uint32_t> captureErrors{0};
 std::atomic<uint32_t> sendErrors{0};
+constexpr uint32_t maxFrameAgeMs = 1500;
+std::atomic<uint32_t> staleFrames{0};
+std::atomic<uint32_t> lastFrameAgeMs{0};
+std::atomic<uint32_t> lastCaptureMs{0};
+std::atomic<uint32_t> lastSendMs{0};
 
 void heartbeat(void*) {
   TickType_t next = xTaskGetTickCount();
   for (;;) {
     vTaskDelayUntil(&next, pdMS_TO_TICKS(5000));
+    const auto wifiStatus = WiFi.status();
     Serial.printf(
-      "[ESP] uptime=%lus phase=%s frames=%lu camera_err=%lu send_err=%lu heap=%lu wifi=%d\n",
+      "[ESP] uptime=%lus phase=%s frames=%lu camera_err=%lu send_err=%lu stale=%lu age_ms=%lu capture_ms=%lu send_ms=%lu heap=%lu wifi=%d rssi_dbm=%d\n",
       (unsigned long)(millis() / 1000), phaseNames[phase.load()],
       (unsigned long)framesSent.load(), (unsigned long)captureErrors.load(),
-      (unsigned long)sendErrors.load(), (unsigned long)ESP.getFreeHeap(),
-      (int)WiFi.status());
+      (unsigned long)sendErrors.load(), (unsigned long)staleFrames.load(),
+      (unsigned long)lastFrameAgeMs.load(), (unsigned long)lastCaptureMs.load(),
+      (unsigned long)lastSendMs.load(), (unsigned long)ESP.getFreeHeap(),
+      (int)wifiStatus, wifiStatus == WL_CONNECTED ? WiFi.RSSI() : 0);
   }
 }
 
@@ -74,7 +83,7 @@ static const char page[] = R"HTML(
 <title>ESP32-S3 kamerateszt</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p id="status" role="status">Első kép letöltése…</p>
-<img id="camera" alt="Kamerakép">
+<img id="camera" alt="Kamerakép" hidden>
 <script>
   const camera = document.getElementById('camera');
   const statusLine = document.getElementById('status');
@@ -84,7 +93,7 @@ static const char page[] = R"HTML(
     const timeout = setTimeout(() => controller.abort(), 3000);
     let nextDelay = 300;
     try {
-      const response = await fetch('/kep', {
+      const response = await fetch('/kep?t=' + Date.now(), {
         cache: 'no-store', signal: controller.signal
       });
       if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -92,8 +101,11 @@ static const char page[] = R"HTML(
       camera.src = url;
       if (previousUrl) URL.revokeObjectURL(previousUrl);
       previousUrl = url;
-      statusLine.textContent = 'Utolsó letöltés: ' + new Date().toLocaleTimeString();
+      camera.hidden = false;
+      statusLine.textContent = 'Utolsó letöltés: ' + new Date().toLocaleTimeString()
+        + ' · Képkor küldéskor: ' + response.headers.get('X-Frame-Age-Ms') + ' ms';
     } catch (error) {
+      camera.hidden = true;
       nextDelay = 1000;
       statusLine.textContent = error.name === 'AbortError'
         ? 'A képletöltés túllépte a 3 másodpercet. Újrapróbálkozás…'
@@ -114,23 +126,55 @@ esp_err_t servePage(httpd_req_t* request) {
   return httpd_resp_send(request, page, HTTPD_RESP_USE_STRLEN);
 }
 
+uint32_t frameAgeMs(const camera_fb_t& frame) {
+  // The camera driver and esp_timer use the same boot-relative timebase.
+  const int64_t frameUs = int64_t(frame.timestamp.tv_sec) * 1000000
+                        + frame.timestamp.tv_usec;
+  const int64_t ageUs = esp_timer_get_time() - frameUs;
+  return ageUs > 0 ? uint32_t(ageUs / 1000) : 0;
+}
+
 esp_err_t serveFrame(httpd_req_t* request) {
   phase.store(CAPTURE);
-  camera_fb_t* frame = esp_camera_fb_get();
+  const uint32_t captureStarted = millis();
+  camera_fb_t* frame = nullptr;
+  const char* failure = "Camera frame too old";
+  uint32_t ageMs = 0;
+  // Returning an old buffer lets the camera refill it after an idle period.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    frame = esp_camera_fb_get();
+    if (frame == nullptr) {
+      ++captureErrors;
+      failure = "Camera capture failed";
+      break;
+    }
+    ageMs = frameAgeMs(*frame);
+    lastFrameAgeMs.store(ageMs);
+    if (ageMs <= maxFrameAgeMs) break;
+    ++staleFrames;
+    esp_camera_fb_return(frame);
+    frame = nullptr;
+  }
+  lastCaptureMs.store(millis() - captureStarted);
+
   phase.store(SEND);
+  const uint32_t sendStarted = millis();
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
   esp_err_t result;
   if (frame == nullptr) {
-    ++captureErrors;
     httpd_resp_set_status(request, "503 Service Unavailable");
     httpd_resp_set_type(request, "text/plain");
-    result = httpd_resp_sendstr(request, "Camera capture failed");
+    result = httpd_resp_sendstr(request, failure);
   } else {
+    char ageHeader[16];
+    snprintf(ageHeader, sizeof(ageHeader), "%lu", (unsigned long)ageMs);
+    httpd_resp_set_hdr(request, "X-Frame-Age-Ms", ageHeader);
     httpd_resp_set_type(request, "image/jpeg");
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     result = httpd_resp_send(request, reinterpret_cast<const char*>(frame->buf), frame->len);
     esp_camera_fb_return(frame);
     if (result == ESP_OK) ++framesSent;
   }
+  lastSendMs.store(millis() - sendStarted);
   if (result != ESP_OK) ++sendErrors;
   phase.store(IDLE);
   return result;
