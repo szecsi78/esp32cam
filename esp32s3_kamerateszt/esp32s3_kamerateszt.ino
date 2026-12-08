@@ -67,8 +67,8 @@ camera_config_t cameraConfig() {
   camera.xclk_freq_hz = 20000000;
   camera.pixel_format = PIXFORMAT_JPEG;
   const bool hasPsram = psramFound();
-  camera.frame_size = hasPsram ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
-  camera.jpeg_quality = 12;
+  camera.frame_size = FRAMESIZE_QVGA;
+  camera.jpeg_quality = 16;
   camera.fb_count = hasPsram ? 2 : 1;
   camera.fb_location = hasPsram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   camera.grab_mode = hasPsram ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
@@ -80,9 +80,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v3</title>
+<title>ESP32-S3 kamerateszt v4</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v3</p>
+<p>Diagnosztika v4 · 320 × 240</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -125,6 +125,12 @@ esp_err_t servePage(httpd_req_t* request) {
   httpd_resp_set_type(request, "text/html; charset=utf-8");
   httpd_resp_set_hdr(request, "Cache-Control", "no-store");
   return httpd_resp_send(request, page, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t servePing(httpd_req_t* request) {
+  httpd_resp_set_type(request, "text/plain; charset=utf-8");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(request, "ok\n");
 }
 
 uint32_t frameAgeMs(const camera_fb_t& frame) {
@@ -200,8 +206,14 @@ esp_err_t startServer() {
   image.method = HTTP_GET;
   image.handler = serveFrame;
 
+  httpd_uri_t ping = {};
+  ping.uri = "/ping";
+  ping.method = HTTP_GET;
+  ping.handler = servePing;
+
   error = httpd_register_uri_handler(server, &root);
   if (error == ESP_OK) error = httpd_register_uri_handler(server, &image);
+  if (error == ESP_OK) error = httpd_register_uri_handler(server, &ping);
   if (error != ESP_OK) httpd_stop(server);
   return error;
 }
@@ -228,7 +240,7 @@ void setup() {
   phase.store(WIFI_CONNECT);
   WiFi.mode(WIFI_STA);
   const bool sleepDisabled = WiFi.setSleep(false);
-  Serial.printf("[BOOT] diagnostics=v3 wifi_sleep_disabled=%s\n",
+  Serial.printf("[BOOT] diagnostics=v4 wifi_sleep_disabled=%s\n",
                 sleepDisabled ? "yes" : "no");
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiName, wifiPassword);
