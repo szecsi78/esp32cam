@@ -80,8 +80,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt</title>
+<title>ESP32-S3 kamerateszt v3</title>
 <h1>ESP32-S3 kamerakép</h1>
+<p>Diagnosztika v3</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -226,6 +227,9 @@ void setup() {
 
   phase.store(WIFI_CONNECT);
   WiFi.mode(WIFI_STA);
+  const bool sleepDisabled = WiFi.setSleep(false);
+  Serial.printf("[BOOT] diagnostics=v3 wifi_sleep_disabled=%s\n",
+                sleepDisabled ? "yes" : "no");
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiName, wifiPassword);
   while (WiFi.status() != WL_CONNECTED) delay(250);
