@@ -66,7 +66,7 @@ camera_config_t cameraConfig() {
   camera.pin_pclk = 13;
   camera.ledc_channel = LEDC_CHANNEL_0;
   camera.ledc_timer = LEDC_TIMER_0;
-  camera.xclk_freq_hz = 20000000;
+  camera.xclk_freq_hz = 16000000;
   camera.pixel_format = PIXFORMAT_JPEG;
   const bool hasPsram = psramFound();
   camera.frame_size = FRAMESIZE_QVGA;
@@ -82,9 +82,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v6</title>
+<title>ESP32-S3 kamerateszt v7</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v6 · 320 × 240</p>
+<p>Diagnosztika v7 · 320 × 240 · XCLK 16 MHz</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -295,7 +295,7 @@ void setup() {
   phase.store(WIFI_CONNECT);
   WiFi.mode(WIFI_STA);
   const bool sleepDisabled = WiFi.setSleep(false);
-  Serial.printf("[BOOT] diagnostics=v6 wifi_sleep_disabled=%s\n",
+  Serial.printf("[BOOT] diagnostics=v7 wifi_sleep_disabled=%s\n",
                 sleepDisabled ? "yes" : "no");
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiName, wifiPassword);
