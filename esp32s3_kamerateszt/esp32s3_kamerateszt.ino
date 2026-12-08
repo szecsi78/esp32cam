@@ -80,9 +80,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v4</title>
+<title>ESP32-S3 kamerateszt v5</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v4 · 320 × 240</p>
+<p>Diagnosztika v5 · 320 × 240</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -166,6 +166,7 @@ esp_err_t serveFrame(httpd_req_t* request) {
 
   phase.store(SEND);
   const uint32_t sendStarted = millis();
+  httpd_resp_set_hdr(request, "Connection", "close");
   httpd_resp_set_hdr(request, "Cache-Control", "no-store");
   esp_err_t result;
   if (frame == nullptr) {
@@ -184,7 +185,9 @@ esp_err_t serveFrame(httpd_req_t* request) {
   lastSendMs.store(millis() - sendStarted);
   if (result != ESP_OK) ++sendErrors;
   phase.store(IDLE);
-  return result;
+  // A non-OK URI-handler result makes esp_http_server close this session.
+  // Count the actual send result above, before requesting the close.
+  return ESP_FAIL;
 }
 
 esp_err_t startServer() {
@@ -240,7 +243,7 @@ void setup() {
   phase.store(WIFI_CONNECT);
   WiFi.mode(WIFI_STA);
   const bool sleepDisabled = WiFi.setSleep(false);
-  Serial.printf("[BOOT] diagnostics=v4 wifi_sleep_disabled=%s\n",
+  Serial.printf("[BOOT] diagnostics=v5 wifi_sleep_disabled=%s\n",
                 sleepDisabled ? "yes" : "no");
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiName, wifiPassword);
