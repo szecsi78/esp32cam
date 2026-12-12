@@ -14,7 +14,7 @@ underside_clearance = 1.2;
 top_clearance = 0.6;
 
 // Az USB-C aljzatok kozepe a bal NYAK-eltol, a foto alapjan becsulve.
-usb_side = "left"; // [left, right]
+usb_side = "right"; // [left, right]
 usb_left_x = 7;
 usb_right_x = 21;
 usb_x = usb_side == "left" ? usb_left_x : usb_right_x;
