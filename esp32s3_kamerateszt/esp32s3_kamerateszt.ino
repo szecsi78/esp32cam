@@ -1,7 +1,6 @@
 #include <WiFi.h>
 #include <Preferences.h>
-#include <Update.h>
-#include "esp_ota_ops.h"
+#include <ArduinoOTA.h>
 #include "mbedtls/base64.h"
 #include "esp_camera.h"
 #include "esp_http_server.h"
@@ -25,6 +24,7 @@ char adminPassword[17];
 char expectedAuthorization[64];
 std::atomic<bool> restartPending{false};
 std::atomic<uint32_t> restartAt{0};
+bool otaStarted = false;
 
 enum Phase : uint32_t {
   STARTUP, CAMERA_INIT, CAMERA_ERROR, WIFI_CONNECT, SERVER_ERROR,
@@ -110,10 +110,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v12</title>
+<title>ESP32-S3 kamerateszt v13</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p><a href="/config">Wi-Fi beállítások és firmware-frissítés</a></p>
-<p>Diagnosztika v12 · <span id="resolution">1 kép/mp</span></p>
+<p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
+<p>Diagnosztika v13 · <span id="resolution">1 kép/mp</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -261,11 +261,8 @@ static const char configPage[] = R"HTML(
   <p><label>Jelszó <input id="password" type="password" autocomplete="new-password"></label></p>
   <button>Mentés és újraindítás</button>
 </form>
-<h2>Firmware-frissítés</h2>
-<form id="ota">
-  <p><label>Alkalmazásfájl (.bin) <input id="firmware" type="file" accept=".bin" required></label></p>
-  <button>Feltöltés és újraindítás</button>
-</form>
+<h2>Hálózati feltöltés</h2>
+<p>Az Arduino IDE Eszközök → Port menüjében válaszd az esp32-cam hálózati portot, majd kattints a Feltöltés gombra.</p>
 <p id="status" role="status"></p>
 <script>
   const byId = id => document.getElementById(id);
@@ -320,13 +317,6 @@ static const char configPage[] = R"HTML(
       if (!ssid.length || ssid.length > 32 || password.length > 64)
         throw new Error('A hálózatnév legfeljebb 32, a jelszó 64 bájt lehet.');
       await post('/config/wifi', new Blob([Uint8Array.of(ssid.length), ssid, password]));
-    });
-  };
-  byId('ota').onsubmit = event => {
-    event.preventDefault();
-    run(event.submitter, async () => {
-      statusLine.textContent = 'Firmware feltöltése, ne kapcsold ki az ESP-t…';
-      await post('/config/ota', byId('firmware').files[0]);
     });
   };
 </script>
@@ -427,39 +417,6 @@ esp_err_t saveWifi(httpd_req_t* request) {
   return result;
 }
 
-esp_err_t uploadFirmware(httpd_req_t* request) {
-  if (!configWriteAllowed(request)) return ESP_FAIL;
-  const esp_partition_t* partition = esp_ota_get_next_update_partition(nullptr);
-  const size_t size = request->content_len;
-  if (partition == nullptr || size == 0 || size > partition->size) {
-    replyText(request, "400 Bad Request", "Nincs megfelelő méretű OTA-partíció, vagy hibás a fájlméret.");
-    return ESP_FAIL;
-  }
-  if (!Update.begin(size, U_FLASH)) {
-    replyText(request, "500 Internal Server Error", "Az OTA-frissítés nem indult el.");
-    return ESP_FAIL;
-  }
-  uint8_t chunk[1024];
-  size_t remaining = size;
-  while (remaining > 0) {
-    const size_t limit = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-    const int n = httpd_req_recv(request, reinterpret_cast<char*>(chunk), limit);
-    if (n <= 0 || Update.write(chunk, n) != static_cast<size_t>(n)) {
-      Update.abort();
-      replyText(request, "500 Internal Server Error", "A feltöltés megszakadt. Az eredeti firmware fut tovább.");
-      return ESP_FAIL;
-    }
-    remaining -= n;
-  }
-  if (!Update.end()) {
-    Update.abort();
-    return replyText(request, "400 Bad Request", "A firmware ellenőrzése vagy aktiválása sikertelen.");
-  }
-  const esp_err_t result = replyText(request, "200 OK", "Frissítés kész. Az ESP újraindul.");
-  scheduleRestart();
-  return result;
-}
-
 esp_err_t startServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.recv_wait_timeout = 2;
@@ -492,8 +449,7 @@ esp_err_t startServer() {
   const httpd_uri_t configRoutes[] = {
     {"/config", HTTP_GET, serveConfig, nullptr},
     {"/config/scan", HTTP_GET, scanWifi, nullptr},
-    {"/config/wifi", HTTP_POST, saveWifi, nullptr},
-    {"/config/ota", HTTP_POST, uploadFirmware, nullptr}
+    {"/config/wifi", HTTP_POST, saveWifi, nullptr}
   };
   for (const auto& route : configRoutes) {
     if (error != ESP_OK) break;
@@ -602,11 +558,22 @@ void setup() {
     Serial.println("[BOOT] Access point start failed.");
     return;
   }
-  Serial.printf("[BOOT] v12 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
+  Serial.printf("[BOOT] v13 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
   Serial.print("Konfiguráció: http://");
   Serial.print(WiFi.softAPIP());
   Serial.println("/config");
   if (wifiSettings.ssid[0]) WiFi.begin(wifiSettings.ssid, wifiSettings.password);
+
+  ArduinoOTA.setHostname("esp32-cam");
+  ArduinoOTA.setPassword(adminPassword);
+  ArduinoOTA.onStart([]() { Serial.println("[OTA] Upload started."); });
+  ArduinoOTA.onEnd([]() { Serial.println("[OTA] Upload complete."); });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA] Error: %u\n", (unsigned)error);
+  });
+  ArduinoOTA.begin();
+  otaStarted = true;
+  Serial.println("[OTA] Arduino IDE network port: esp32-cam");
 
   phase.store(CAMERA_INIT);
   bool useVga = psramFound();
@@ -675,5 +642,6 @@ void loop() {
   }
   wasConnected = connected;
   if (restartPending.load() && int32_t(millis() - restartAt.load()) >= 0) ESP.restart();
-  delay(100);
+  if (otaStarted && !restartPending.load()) ArduinoOTA.handle();
+  delay(10);
 }
