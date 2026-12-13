@@ -2,6 +2,7 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_system.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "lwip/ip_addr.h"
 #include "ping/ping_sock.h"
@@ -11,6 +12,8 @@
 
 const char* wifiName = "WIFI_NEVE";
 const char* wifiPassword = "WIFI_JELSZAVA";
+constexpr bool directWifiTest = true; // false: use the home router again
+constexpr uint8_t directWifiChannel = 1;
 
 enum Phase : uint32_t {
   STARTUP, CAMERA_INIT, CAMERA_ERROR, WIFI_CONNECT, SERVER_ERROR,
@@ -94,9 +97,9 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v9</title>
+<title>ESP32-S3 kamerateszt v10</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v9 · 320 × 240 · 1 kép/mp</p>
+<p>Diagnosztika v10 · 320 × 240 · 1 kép/mp</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -322,14 +325,31 @@ void setup() {
   }
 
   phase.store(WIFI_CONNECT);
-  WiFi.mode(WIFI_STA);
-  const bool sleepDisabled = WiFi.setSleep(false);
-  Serial.printf("[BOOT] diagnostics=v9 wifi_sleep_disabled=%s\n",
-                sleepDisabled ? "yes" : "no");
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(wifiName, wifiPassword);
-  while (WiFi.status() != WL_CONNECTED) delay(250);
-  startGatewayPing(WiFi.gatewayIP());
+  IPAddress cameraAddress;
+  if (directWifiTest) {
+    WiFi.mode(WIFI_AP);
+    char passphrase[17];
+    snprintf(passphrase, sizeof(passphrase), "%08lx%08lx",
+             (unsigned long)esp_random(), (unsigned long)esp_random());
+    if (!WiFi.softAP("ESP32-CAM-teszt", passphrase, directWifiChannel)) {
+      phase.store(SERVER_ERROR);
+      Serial.println("[BOOT] Direct Wi-Fi start failed");
+      return;
+    }
+    cameraAddress = WiFi.softAPIP();
+    Serial.printf("[BOOT] diagnostics=v10 mode=AP channel=%u SSID=ESP32-CAM-teszt password=%s\n",
+                  (unsigned)directWifiChannel, passphrase);
+  } else {
+    WiFi.mode(WIFI_STA);
+    const bool sleepDisabled = WiFi.setSleep(false);
+    Serial.printf("[BOOT] diagnostics=v10 mode=STA wifi_sleep_disabled=%s\n",
+                  sleepDisabled ? "yes" : "no");
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(wifiName, wifiPassword);
+    while (WiFi.status() != WL_CONNECTED) delay(250);
+    cameraAddress = WiFi.localIP();
+    startGatewayPing(WiFi.gatewayIP());
+  }
 
   jpegLock = xSemaphoreCreateMutex();
   if (jpegLock == nullptr ||
@@ -352,7 +372,7 @@ void setup() {
     return;
   }
   Serial.print("Kamera címe: http://");
-  Serial.println(WiFi.localIP());
+  Serial.println(cameraAddress);
 }
 
 void loop() {
