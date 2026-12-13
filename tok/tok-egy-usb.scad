@@ -5,9 +5,12 @@ board_length = 57;
 board_height = 12; // A NYAK aljatol az objektiv tetejeig.
 lens_y = 37;
 lens_diameter = 7;
+camera_lip_height = 3;
+camera_lip_inner_d = 14;
+camera_lip_wall = 1.2;
 
 wall = 2;
-floor = 2;
+floor = 1;
 lid_thickness = 2.4;
 lip_height = 2;
 lip_thickness = 1.2;
@@ -107,12 +110,17 @@ module lid() {
             translate([outer_x, outer_y, 0])
                 cube([outer_w, outer_l, lid_thickness]);
             lid_lip();
+            translate([board_width / 2, lens_y, lid_thickness - eps])
+                cylinder(h = camera_lip_height + eps,
+                         d = camera_lip_inner_d + 2 * camera_lip_wall);
             screw_positions() cylinder(h = lid_thickness, r = boss_radius);
         }
 
         translate([board_width / 2, lens_y, -eps])
             cylinder(h = lid_thickness + 2 * eps,
                      d1 = lens_diameter + 4, d2 = lens_diameter + 1.6);
+        translate([board_width / 2, lens_y, lid_thickness])
+            cylinder(h = camera_lip_height + eps, d = camera_lip_inner_d);
 
         screw_positions()
             translate([0, 0, -eps])
