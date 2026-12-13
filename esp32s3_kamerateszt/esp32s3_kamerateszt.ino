@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include "esp32-hal-rgb-led.h"
 #include <Preferences.h>
 #include <ArduinoOTA.h>
 #include "mbedtls/base64.h"
@@ -18,6 +19,8 @@
 
 // Set false to use the saved router credentials on startup.
 constexpr bool directWifi = false;
+constexpr uint8_t rgbLedPin = 48;
+constexpr uint8_t whiteLedLevel = 32;
 constexpr char apSsid[] = "ESP32-CAM-teszt";
 // Set false to observe Wi-Fi drops undisturbed (no forced reconnect/restart).
 constexpr bool networkWatchdog = true;
@@ -757,6 +760,7 @@ void runNetworkWatchdog() {
 
 void setup() {
   Serial.begin(115200);
+  rgbLedWrite(rgbLedPin, whiteLedLevel, whiteLedLevel, whiteLedLevel);
   delay(1000);
   const esp_reset_reason_t resetReason = esp_reset_reason();
   if (rtcMagic != rtcMagicValue || resetReason == ESP_RST_POWERON ||
