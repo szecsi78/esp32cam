@@ -5,7 +5,7 @@
 // vagy „inaktivitás miatt leválasztva” = 4 után soha többé), és azt sem veszi észre, ha a WiFi „kapcsolódva”
 // van, de semmi nem jut át (pl. az ismétlő újraindult, vagy a címe ütközik). Ezért:
 //   - „működik” = van WiFi ÉS mostanában bizonyítottan átjutott forgalom (MQTT-kapcsolat, kiszolgált HTTP-kérés,
-//     vagy a router 80-as portja válaszolt) — így a Home Assistant leállása (bróker nem elérhető) NEM hiba;
+//     vagy a router válaszolt) — így a Home Assistant leállása (bróker nem elérhető) NEM hiba;
 //   - ha nem működik: 1 perc után kényszerített újracsatlakozás, utána percenként újra;
 //   - ha 5 perce nincs WiFi: saját hozzáférési pont is (a háttérben tovább próbálja az ismert hálózatokat);
 //     ha az indulás óta még egyszer sem volt WiFi (pl. új helyen), már 30 mp után — így telefonról gyorsan
@@ -58,11 +58,11 @@ inline uint32_t inditasiHatar(const Beallitas &b) {
   return b.inditasUtanMs << n;  // 15 perc, 30, 60, 120, max. 240 perc
 }
 
-// Működik-e most a hálózat (WiFi + friss forgalom-bizonyíték; csatlakozás után türelmi idő).
-inline bool mukodik(const Beallitas &b, const Allapot &a, const Bemenet &in) {
-  if (!in.wifi) return false;
-  if (in.vanBizonyitek && (uint32_t)(in.most - in.bizonyitek) <= b.forgalomAblakMs) return true;
-  return (uint32_t)(in.most - a.wifiFelSince) < b.forgalomAblakMs;  // most kapcsolódott, várunk a forgalomra
+// A bizonyíték az aktuális Wi-Fi-csatlakozás után érkezzen.
+inline bool frissBizonyitek(const Beallitas &b, const Allapot &a, const Bemenet &in) {
+  const uint32_t kor = in.most - in.bizonyitek;
+  return in.wifi && in.vanBizonyitek && kor <= b.forgalomAblakMs &&
+         kor <= (uint32_t)(in.most - a.wifiFelSince);
 }
 
 // Másodpercenként hívandó; egyszerre egy teendőt ad vissza.
@@ -77,7 +77,7 @@ inline Teendo lepes(const Beallitas &b, Allapot &a, const Bemenet &in) {
   if (!in.wifi && a.wifiVolt) a.wifiLeSince = in.most;
   a.wifiVolt = in.wifi;
 
-  const bool ok = mukodik(b, a, in);
+  const bool ok = frissBizonyitek(b, a, in);
   const bool beallit = in.apKliensek > 0;  // valaki a saját AP-n van: ne zavarjuk
   if (ok) {
     a.rossz = false;
@@ -85,7 +85,13 @@ inline Teendo lepes(const Beallitas &b, Allapot &a, const Bemenet &in) {
     if (a.apBe && !beallit) { a.apBe = false; return AP_KI; }
   } else {
     a.jo = false;
-    if (!a.rossz) { a.rossz = true; a.rosszSince = a.utolsoUjra = in.most; }
+    // A türelmi idő csak egy új hibaszakasz kezdetét késlelteti.
+    // Az újracsatlakozás önmagában nem törli a már tartó hibát.
+    if (!a.rossz) {
+      if (in.wifi && (uint32_t)(in.most - a.wifiFelSince) < b.forgalomAblakMs) return SEMMI;
+      a.rossz = true;
+      a.rosszSince = a.utolsoUjra = in.most;
+    }
     const uint32_t rosszIdeje = in.most - a.rosszSince;
     if (rosszIdeje >= inditasiHatar(b) && !beallit) return UJRAINDITAS_HALOZAT;
     const uint32_t apHatar = a.voltValaha ? b.apUtanMs : b.apElsoMs;

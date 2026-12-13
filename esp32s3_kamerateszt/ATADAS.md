@@ -1,6 +1,6 @@
 # Átadás: ESP32-S3 kamerateszt (v19)
 
-Állapot: 2026-12-13, commit `3bfbcf0`. A program **lefordul, de az eszközre még nincs feltöltve**,
+Állapot: 2026-12-13. A program **lefordul, de az eszközre még nincs feltöltve**,
 tehát a v19 élesben nincs kipróbálva.
 
 ## Mi ez
@@ -33,17 +33,17 @@ vettem: ellenőrizd, hogy egyezik-e a lappal.
 - `r`: az eredmények kiírása
 
 ## Új a v19-ben: hálózat-őr
-A nyomásmérő `halozat_or.h` fájljának változatlan másolata. Változtatás előtt diffeld a `~/nyomasmero/nyomasmero/`
-mappában lévővel; a PC-s tesztje is ott van: `test/test_halozat_or.cpp`.
+A döntési logika a nyomásmérő hálózat-őréből indult. A kamerás változat regressziós tesztje a repóban található (`tests/halozat_or_test.cpp`).
 
-- **Működik** = van Wi-Fi, és a routerre küldött ping 3 percen belül válaszolt.
+- **Működik** = van Wi-Fi, és az aktuális csatlakozás óta érkezett pingválasz, amely legfeljebb 3 perces.
+- A kezdeti türelmi idő a már futó hibaszámlálót nem nullázza. Az átjáró változásakor a ping az új címre indul.
 - Ha nem működik:
   - 1 perc után újracsatlakozik, utána percenként újra;
   - 5 perc Wi-Fi nélkül elindítja a beállító AP-t;
   - 15 perc után újraindul. Egymás utáni újraindításoknál a várakozás duplázódik, legfeljebb 240 percig.
     A számláló túléli a szoftveres újraindítást.
 - Ha induláskor nem jön fel a router, a beállító AP elindul, de a program a háttérben tovább próbálja a routert.
-  Amikor a router újra működik, az AP-t leállítja. Ez a v19 előtt nem így volt: az AP kézi újraindításig fennmaradt.
+  A beállító AP-t akkor állítja le, ha az aktuális csatlakozás óta sikeres ping érkezett és senki sem használja az AP-t. Ez a v19 előtt nem így volt: az AP kézi újraindításig fennmaradt.
 - Nem lép közbe, ha:
   - valaki a beállító AP-ra kapcsolódott;
   - méréssorozat fut;

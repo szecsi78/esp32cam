@@ -14,7 +14,7 @@
 #include <cstring>
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
-#include "halozat_or.h"  // Network watchdog from ~/nyomasmero (keep byte-identical; PC test there).
+#include "halozat_or.h"
 
 // Set false to use the saved router credentials on startup.
 constexpr bool directWifi = false;
@@ -30,8 +30,12 @@ halozat::Allapot watchdogState;
 bool watchdogEnabled = false;  // Only with saved router credentials and !directWifi.
 bool apOn = false;
 uint32_t forcedReconnects = 0;
-std::atomic<uint32_t> lastPingReplyMs{0};
-std::atomic<bool> anyPingReply{false};
+portMUX_TYPE pingProofLock = portMUX_INITIALIZER_UNLOCKED;
+esp_ping_handle_t proofSession = nullptr;
+uint32_t lastPingReplyMs = 0;
+bool anyPingReply = false;
+esp_ping_handle_t gatewayPingSession = nullptr;
+IPAddress pingGateway;
 RTC_NOINIT_ATTR uint32_t rtcMagic;
 RTC_NOINIT_ATTR uint8_t rtcBackoff;  // Consecutive watchdog restarts (survives soft reset).
 constexpr uint32_t rtcMagicValue = 0x4B414D31;
@@ -606,8 +610,12 @@ void onPingSuccess(esp_ping_handle_t session, void*) {
   esp_ping_get_profile(session, ESP_PING_PROF_TIMEGAP,
                        &roundTripMs, sizeof(roundTripMs));
   recordPing(roundTripMs, uint32_t(replyUs / 1000));
-  lastPingReplyMs.store(millis());
-  anyPingReply.store(true);
+  portENTER_CRITICAL(&pingProofLock);
+  if (proofSession == session) {
+    lastPingReplyMs = uint32_t(replyUs / 1000);
+    anyPingReply = true;
+  }
+  portEXIT_CRITICAL(&pingProofLock);
   Serial.printf("[PING] reply_us=%lld rtt_ms=%lu rssi_dbm=%ld\n",
                 replyUs, (unsigned long)roundTripMs,
                 (long)WiFi.RSSI());
@@ -622,12 +630,20 @@ void onPingTimeout(esp_ping_handle_t, void*) {
                 status == WL_CONNECTED ? (long)WiFi.RSSI() : 0L);
 }
 
-void startGatewayPing(const IPAddress& gateway) {
+void resetPingProof(esp_ping_handle_t session) {
+  portENTER_CRITICAL(&pingProofLock);
+  proofSession = session;
+  lastPingReplyMs = 0;
+  anyPingReply = false;
+  portEXIT_CRITICAL(&pingProofLock);
+}
+
+bool startGatewayPing(const IPAddress& gateway) {
   const String gatewayText = gateway.toString();
   esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
   if (!ipaddr_aton(gatewayText.c_str(), &config.target_addr)) {
     Serial.println("Hibas atjarocim.");
-    return;
+    return false;
   }
   config.count = ESP_PING_COUNT_INFINITE;
   config.interval_ms = pingIntervalMs;
@@ -640,14 +656,34 @@ void startGatewayPing(const IPAddress& gateway) {
   esp_ping_handle_t pingSession = nullptr;
   esp_err_t error = esp_ping_new_session(&config, &callbacks, &pingSession);
   if (error == ESP_OK) {
+    resetPingProof(pingSession);
     error = esp_ping_start(pingSession);
     if (error == ESP_OK) {
+      gatewayPingSession = pingSession;
+      pingGateway = gateway;
       Serial.printf("Ping cel: %s\n", gatewayText.c_str());
-      return;
+      return true;
     }
+    resetPingProof(nullptr);
     esp_ping_delete_session(pingSession);
   }
   Serial.printf("Ping inditasi hiba: %s\n", esp_err_to_name(error));
+  return false;
+}
+
+void updateGatewayPing(bool connected) {
+  static uint32_t nextAttemptMs = 0;
+  const IPAddress gateway = connected ? WiFi.gatewayIP() : IPAddress(0, 0, 0, 0);
+  if (gatewayPingSession != nullptr) {
+    if (gateway == pingGateway) return;
+    resetPingProof(nullptr);
+    esp_ping_stop(gatewayPingSession);
+    esp_ping_delete_session(gatewayPingSession);
+    gatewayPingSession = nullptr;
+    nextAttemptMs = millis();
+  }
+  if (gateway == IPAddress(0, 0, 0, 0) || int32_t(millis() - nextAttemptMs) < 0) return;
+  if (!startGatewayPing(gateway)) nextAttemptMs = millis() + 2000;
 }
 
 // Stops the core's own retries first: they hop channels and make the AP unusable.
@@ -670,8 +706,10 @@ void runNetworkWatchdog() {
   if (millis() - lastStepMs < 1000) return;
   // Load the ping proof before millis(), so a reply in between cannot make
   // now - proofMs wrap around.
-  const bool anyProof = anyPingReply.load();
-  const uint32_t proofMs = lastPingReplyMs.load();
+  portENTER_CRITICAL(&pingProofLock);
+  const bool anyProof = anyPingReply;
+  const uint32_t proofMs = lastPingReplyMs;
+  portEXIT_CRITICAL(&pingProofLock);
   const uint32_t now = millis();
   lastStepMs = now;
 
@@ -886,7 +924,6 @@ void setup() {
 
 void loop() {
   static bool wasConnected = false;
-  static bool pingStarted = false;
   const bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
     Serial.printf("[Wi-Fi] BSSID=%s channel=%ld RSSI=%ld dBm\n",
@@ -894,12 +931,9 @@ void loop() {
     Serial.print("Router felőli konfiguráció: http://");
     Serial.print(WiFi.localIP());
     Serial.println("/config");
-    if (!pingStarted) {
-      startGatewayPing(WiFi.gatewayIP());
-      pingStarted = true;
-    }
   }
   wasConnected = connected;
+  updateGatewayPing(connected);
   while (Serial.available()) {
     const int command = Serial.read();
     if (command == 'r') {
