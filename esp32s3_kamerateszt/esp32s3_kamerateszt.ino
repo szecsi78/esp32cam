@@ -510,8 +510,8 @@ static const char meterPage[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vízóra leolvasása</title>
-<h1>Vízóra leolvasása</h1>
+<title>Vízóra leolvasása v2</title>
+<h1>Vízóra leolvasása v2</h1>
 <p><a href="/">Kamerakép</a></p>
 <p>Keretbe húzással jelöld ki az öt számjegyet. A m³ felirat és a számsor felső és alsó keretvonala maradjon a kijelölésen kívül.</p>
 <p><label><input id="mirror" type="checkbox" checked> Tükrözött a kamerakép</label></p>
@@ -683,7 +683,7 @@ esp_err_t startServer() {
   config.send_wait_timeout = 2;
   config.lru_purge_enable = true;
   config.max_uri_handlers = 8;
-  config.stack_size = 8192;
+  config.stack_size = 12288;
   httpd_handle_t server = nullptr;
 
   esp_err_t error = httpd_start(&server, &config);

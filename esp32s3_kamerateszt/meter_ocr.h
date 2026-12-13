@@ -57,37 +57,87 @@ inline Match classify(const uint8_t* rgb, int stride, Rect cell, bool mirror) {
         }
     }
 
-    int left=cell.w, top=cell.h, right=-1, bottom=-1;
-    unsigned ink=0, inkSum=0;
-    for (int y=0;y<cell.h;++y) {
-        for (int x=0;x<cell.w;++x) {
-            const unsigned v=gray(rgb,stride,cell.x+x,cell.y+y);
-            if (v>threshold) continue;
+    if (merit == 0) return {'?',0,0};
+    constexpr int maxGridW=40, maxGridH=40;
+    const int gw=cell.w<maxGridW ? cell.w : maxGridW;
+    const int gh=cell.h<maxGridH ? cell.h : maxGridH;
+    uint8_t mask[maxGridW*maxGridH]{};
+    for (int y=0;y<gh;++y) {
+        for (int x=0;x<gw;++x) {
+            const int px=cell.x+(2*x+1)*cell.w/(2*gw);
+            const int py=cell.y+(2*y+1)*cell.h/(2*gh);
+            mask[y*gw+x]=gray(rgb,stride,px,py)<=threshold;
+        }
+    }
+
+    // Remove long strokes close to a cell edge before isolating the glyph.
+    for (int x=0;x<gw;++x) {
+        if (x>=gw/3 && x<gw-gw/3) continue;
+        int count=0;
+        for (int y=0;y<gh;++y) count+=mask[y*gw+x];
+        if (count*5>=gh*4)
+            for (int y=0;y<gh;++y) mask[y*gw+x]=0;
+    }
+    for (int y=0;y<gh;++y) {
+        if (y>=gh/5 && y<gh-gh/5) continue;
+        int count=0;
+        for (int x=0;x<gw;++x) count+=mask[y*gw+x];
+        if (count*5>=gw*4)
+            for (int x=0;x<gw;++x) mask[y*gw+x]=0;
+    }
+
+    uint16_t queue[maxGridW*maxGridH];
+    uint16_t observed[rows]{};
+    int total=0, w=0, h=0, bestComponent=0;
+    for (int seed=0;seed<gw*gh;++seed) {
+        if (mask[seed]!=1) continue;
+        int left=gw, top=gh, right=-1, bottom=-1, count=1;
+        queue[0]=seed;
+        mask[seed]=2;
+        for (int i=0;i<count;++i) {
+            const int x=queue[i]%gw, y=queue[i]/gw;
             if (x<left) left=x;
             if (x>right) right=x;
             if (y<top) top=y;
             if (y>bottom) bottom=y;
-            ++ink;
-            inkSum+=v;
-        }
-    }
-    const int w=right-left+1, h=bottom-top+1;
-    if (w<2 || h<5 || h*3<cell.h || ink*16<area || ink*4>area*3 ||
-        (sum-inkSum)/(area-ink) < inkSum/ink + 20) return {'?',0,0};
-
-    uint16_t observed[rows]{};
-    int total=0;
-    for (int y=0;y<rows;++y) {
-        for (int x=0;x<cols;++x) {
-            const int dx=(2*x+1)*w/(2*cols);
-            const int px=mirror ? right-dx : left+dx;
-            const int py=top+(2*y+1)*h/(2*rows);
-            if (gray(rgb,stride,cell.x+px,cell.y+py)<=threshold) {
-                observed[y]|=uint16_t(1)<<x;
-                ++total;
+            for (int dy=-1;dy<=1;++dy) {
+                for (int dx=-1;dx<=1;++dx) {
+                    const int nx=x+dx, ny=y+dy;
+                    if (nx<0 || nx>=gw || ny<0 || ny>=gh) continue;
+                    const int next=ny*gw+nx;
+                    if (mask[next]!=1) continue;
+                    mask[next]=2;
+                    queue[count++]=next;
+                }
             }
         }
+        const int bw=right-left+1, bh=bottom-top+1;
+        const int offset=left+right+1-gw;
+        const int centerDistance=offset<0 ? -offset : offset;
+        const int score=count*(gw-centerDistance);
+        if (bw>=2 && bh>=5 && bh*3>=gh && bw*5>=gw && centerDistance*2<=gw &&
+            !(top==0 && bottom==gh-1) && !(left==0 && right==gw-1) &&
+            count*25>=gw*gh && count*4<gw*gh*3 && score>bestComponent) {
+            bestComponent=score;
+            w=bw;
+            h=bh;
+            total=0;
+            for (int y=0;y<rows;++y) {
+                observed[y]=0;
+                for (int x=0;x<cols;++x) {
+                    const int dx=(2*x+1)*w/(2*cols);
+                    const int px=mirror ? right-dx : left+dx;
+                    const int py=top+(2*y+1)*h/(2*rows);
+                    if (mask[py*gw+px]==2) {
+                        observed[y]|=uint16_t(1)<<x;
+                        ++total;
+                    }
+                }
+            }
+        }
+        for (int i=0;i<count;++i) mask[queue[i]]=3;
     }
+    if (!bestComponent || !total) return {'?',0,0};
     int best=-100, second=-100, winner=0;
     for (int digit=0;digit<10;++digit) {
         int overlap=0, expected=0;
@@ -95,7 +145,7 @@ inline Match classify(const uint8_t* rgb, int stride, Rect cell, bool mirror) {
             overlap+=__builtin_popcount(observed[row]&glyphs[digit][row]);
             expected+=__builtin_popcount(glyphs[digit][row]);
         }
-        const int aspectDelta=w*100/h-glyphAspect[digit];
+        const int aspectDelta=w*cell.w*gh*100/(h*cell.h*gw)-glyphAspect[digit];
         const int score=200*overlap/(total+expected) -
                         (aspectDelta<0 ? -aspectDelta : aspectDelta)/3;
         if (score>best) {
