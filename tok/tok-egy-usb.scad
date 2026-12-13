@@ -10,14 +10,14 @@ camera_lip_inner_d = 14;
 camera_lip_wall = 1.2;
 
 wall = 2;
-floor = 1;
+floor = 2;
 lid_thickness = 2.4;
 lip_height = 2;
 lip_thickness = 1.2;
 lip_clearance = 0.45; // Oldalankent, a belso faltol.
 board_clearance = 0.4;
 underside_clearance = 1.2;
-top_clearance = 0.6;
+top_clearance = -0.4; // Az objektiv 0.4 mm-rel a fedel nyilasaba er.
 
 // Az USB-C aljzatok kozepe a bal NYAK-eltol, a foto alapjan becsulve.
 usb_side = "right"; // [left, right]
