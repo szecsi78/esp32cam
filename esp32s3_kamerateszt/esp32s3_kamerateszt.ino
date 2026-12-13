@@ -6,6 +6,7 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "lwip/ip_addr.h"
@@ -40,10 +41,12 @@ std::atomic<uint32_t> captureErrors{0};
 std::atomic<uint32_t> sendErrors{0};
 constexpr uint32_t maxFrameAgeMs = 1500;
 constexpr uint32_t captureIntervalMs = 1000;
-constexpr size_t jpegCapacity = 24 * 1024;
+constexpr size_t vgaJpegCapacity = 64 * 1024;
+constexpr size_t qvgaJpegCapacity = 24 * 1024;
+size_t jpegCapacity = 0;
 SemaphoreHandle_t jpegLock = nullptr;
-uint8_t latestJpeg[jpegCapacity];
-uint8_t outgoingJpeg[jpegCapacity]; // Used only by the single HTTP server task.
+uint8_t* latestJpeg = nullptr;
+uint8_t* outgoingJpeg = nullptr; // Used only by the single HTTP server task.
 size_t latestLength = 0;
 int64_t latestTimestampUs = 0;
 std::atomic<uint32_t> framesCaptured{0};
@@ -70,7 +73,7 @@ void heartbeat(void*) {
   }
 }
 
-camera_config_t cameraConfig() {
+camera_config_t cameraConfig(bool useVga) {
   camera_config_t camera = {};
   // Freenove ESP32-S3 WROOM CAM
   camera.pin_pwdn = -1;
@@ -94,7 +97,7 @@ camera_config_t cameraConfig() {
   camera.xclk_freq_hz = 10000000;
   camera.pixel_format = PIXFORMAT_JPEG;
   const bool hasPsram = psramFound();
-  camera.frame_size = FRAMESIZE_QVGA;
+  camera.frame_size = useVga ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
   camera.jpeg_quality = 16;
   camera.fb_count = 1;
   camera.fb_location = hasPsram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
@@ -107,15 +110,19 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v11</title>
+<title>ESP32-S3 kamerateszt v12</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi beállítások és firmware-frissítés</a></p>
-<p>Diagnosztika v11 · 320 × 240 · 1 kép/mp</p>
+<p>Diagnosztika v12 · <span id="resolution">1 kép/mp</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
   const camera = document.getElementById('camera');
   const statusLine = document.getElementById('status');
+  camera.onload = () => {
+    document.getElementById('resolution').textContent =
+      camera.naturalWidth + ' × ' + camera.naturalHeight + ' · 1 kép/mp';
+  };
   let previousUrl;
   async function refresh() {
     const controller = new AbortController();
@@ -595,28 +602,54 @@ void setup() {
     Serial.println("[BOOT] Access point start failed.");
     return;
   }
-  Serial.printf("[BOOT] v11 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
+  Serial.printf("[BOOT] v12 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
   Serial.print("Konfiguráció: http://");
   Serial.print(WiFi.softAPIP());
   Serial.println("/config");
   if (wifiSettings.ssid[0]) WiFi.begin(wifiSettings.ssid, wifiSettings.password);
 
   phase.store(CAMERA_INIT);
-  camera_config_t camera = cameraConfig();
-  const esp_err_t cameraError = esp_camera_init(&camera);
-  if (cameraError == ESP_OK) {
-    jpegLock = xSemaphoreCreateMutex();
-    if (jpegLock == nullptr ||
-        xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, nullptr) != pdPASS) {
-      if (jpegLock != nullptr) {
-        vSemaphoreDelete(jpegLock);
+  bool useVga = psramFound();
+  if (useVga) {
+    jpegCapacity = vgaJpegCapacity;
+    latestJpeg = static_cast<uint8_t*>(heap_caps_malloc(jpegCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    outgoingJpeg = static_cast<uint8_t*>(heap_caps_malloc(jpegCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (latestJpeg == nullptr || outgoingJpeg == nullptr) {
+      free(latestJpeg);
+      free(outgoingJpeg);
+      useVga = false;
+    }
+  }
+  if (!useVga) {
+    jpegCapacity = qvgaJpegCapacity;
+    latestJpeg = static_cast<uint8_t*>(malloc(jpegCapacity));
+    outgoingJpeg = static_cast<uint8_t*>(malloc(jpegCapacity));
+  }
+  if (latestJpeg != nullptr && outgoingJpeg != nullptr) {
+    camera_config_t camera = cameraConfig(useVga);
+    const esp_err_t cameraError = esp_camera_init(&camera);
+    if (cameraError == ESP_OK) {
+      jpegLock = xSemaphoreCreateMutex();
+      if (jpegLock != nullptr &&
+          xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, nullptr) == pdPASS) {
+        Serial.printf("[CAM] Resolution: %s\n", useVga ? "640x480" : "320x240");
+      } else {
+        if (jpegLock != nullptr) vSemaphoreDelete(jpegLock);
         jpegLock = nullptr;
+        esp_camera_deinit();
+        Serial.println("[BOOT] Snapshot task or mutex creation failed.");
       }
-      esp_camera_deinit();
-      Serial.println("[BOOT] Snapshot task or mutex creation failed.");
+    } else {
+      Serial.printf("[BOOT] Camera init failed: 0x%x\n", (unsigned)cameraError);
     }
   } else {
-    Serial.printf("[BOOT] Camera init failed: 0x%x\n", (unsigned)cameraError);
+    Serial.println("[BOOT] JPEG buffer allocation failed.");
+  }
+  if (jpegLock == nullptr) {
+    free(latestJpeg);
+    free(outgoingJpeg);
+    latestJpeg = nullptr;
+    outgoingJpeg = nullptr;
   }
 
   phase.store(jpegLock ? IDLE : CAMERA_ERROR);
