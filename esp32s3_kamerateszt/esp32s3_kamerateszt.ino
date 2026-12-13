@@ -14,9 +14,27 @@
 #include <cstring>
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "halozat_or.h"  // Network watchdog from ~/nyomasmero (keep byte-identical; PC test there).
 
 // Set false to use the saved router credentials on startup.
 constexpr bool directWifi = false;
+constexpr char apSsid[] = "ESP32-CAM-teszt";
+// Set false to observe Wi-Fi drops undisturbed (no forced reconnect/restart).
+constexpr bool networkWatchdog = true;
+
+// Network watchdog: the core's auto-reconnect alone does not recover from every
+// disconnect reason, nor from a link that is up but passes no traffic.
+// Traffic proof = a gateway ping reply (written by the ping task).
+halozat::Beallitas watchdogConfig;
+halozat::Allapot watchdogState;
+bool watchdogEnabled = false;  // Only with saved router credentials and !directWifi.
+bool apOn = false;
+uint32_t forcedReconnects = 0;
+std::atomic<uint32_t> lastPingReplyMs{0};
+std::atomic<bool> anyPingReply{false};
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR uint8_t rtcBackoff;  // Consecutive watchdog restarts (survives soft reset).
+constexpr uint32_t rtcMagicValue = 0x4B414D31;
 
 struct WifiSettings {
   char ssid[33];
@@ -144,10 +162,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v18</title>
+<title>ESP32-S3 kamerateszt v19</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v18 · <span id="resolution">időzített mintavétel</span></p>
+<p>Diagnosztika v19 · <span id="resolution">időzített mintavétel</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -588,6 +606,8 @@ void onPingSuccess(esp_ping_handle_t session, void*) {
   esp_ping_get_profile(session, ESP_PING_PROF_TIMEGAP,
                        &roundTripMs, sizeof(roundTripMs));
   recordPing(roundTripMs, uint32_t(replyUs / 1000));
+  lastPingReplyMs.store(millis());
+  anyPingReply.store(true);
   Serial.printf("[PING] reply_us=%lld rtt_ms=%lu rssi_dbm=%ld\n",
                 replyUs, (unsigned long)roundTripMs,
                 (long)WiFi.RSSI());
@@ -630,11 +650,84 @@ void startGatewayPing(const IPAddress& gateway) {
   Serial.printf("Ping inditasi hiba: %s\n", esp_err_to_name(error));
 }
 
+// Stops the core's own retries first: they hop channels and make the AP unusable.
+bool startAccessPoint() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  apOn = WiFi.softAP(apSsid, adminPassword);
+  return apOn;
+}
+
+void reconnectRouter() {
+  WiFi.disconnect();
+  WiFi.begin(wifiSettings.ssid, wifiSettings.password);
+}
+
+void runNetworkWatchdog() {
+  static uint32_t lastStepMs = 0;
+  if (!watchdogEnabled || testRun.active || restartPending.load()) return;
+  if (millis() - lastStepMs < 1000) return;
+  // Load the ping proof before millis(), so a reply in between cannot make
+  // now - proofMs wrap around.
+  const bool anyProof = anyPingReply.load();
+  const uint32_t proofMs = lastPingReplyMs.load();
+  const uint32_t now = millis();
+  lastStepMs = now;
+
+  const bool up = WiFi.status() == WL_CONNECTED;
+  const uint8_t apClients = apOn ? WiFi.softAPgetStationNum() : 0;
+  watchdogConfig.visszalepes = rtcBackoff;
+  const halozat::Teendo action = halozat::lepes(
+    watchdogConfig, watchdogState,
+    halozat::Bemenet{now, up, anyProof, proofMs, apClients, 0});
+  if (halozat::joIdeje(watchdogState, now) > 600000) rtcBackoff = 0;
+  if (action == halozat::SEMMI) return;
+
+  if (action == halozat::UJRACSATLAKOZAS) ++forcedReconnects;
+  Serial.printf("[NET] action=%s wifi=%d proof_age_s=%ld backoff=%u reconnects=%lu\n",
+                halozat::nev(action), (int)up,
+                anyProof ? (long)((now - proofMs) / 1000) : -1L, (unsigned)rtcBackoff,
+                (unsigned long)forcedReconnects);
+  switch (action) {
+    case halozat::UJRACSATLAKOZAS:
+      reconnectRouter();
+      break;
+    case halozat::AP_BE:
+      if (startAccessPoint()) {
+        Serial.printf("[NET] Setup AP: %s -> http://%s/config\n", apSsid,
+                      WiFi.softAPIP().toString().c_str());
+      } else {
+        Serial.println("[NET] Access point start failed.");
+      }
+      // The watchdog keeps retrying the router while nobody is on the AP.
+      break;
+    case halozat::AP_KI:
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(true);
+      apOn = false;
+      break;
+    case halozat::UJRAINDITAS_HALOZAT:
+      if (rtcBackoff < 250) ++rtcBackoff;
+      scheduleRestart();
+      break;
+    default:
+      break;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.printf("[BOOT] reset_reason=%d PSRAM=%lu bytes\n",
-                (int)esp_reset_reason(), (unsigned long)ESP.getPsramSize());
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  if (rtcMagic != rtcMagicValue || resetReason == ESP_RST_POWERON ||
+      resetReason == ESP_RST_BROWNOUT) {
+    rtcMagic = rtcMagicValue;
+    rtcBackoff = 0;
+  }
+  Serial.printf("[BOOT] reset_reason=%d PSRAM=%lu bytes net_backoff=%u\n",
+                (int)resetReason, (unsigned long)ESP.getPsramSize(), (unsigned)rtcBackoff);
 
   if (xTaskCreate(heartbeat, "heartbeat", 4096, nullptr, 2, nullptr) != pdPASS) {
     Serial.println("[BOOT] Heartbeat task creation failed");
@@ -706,20 +799,22 @@ void setup() {
                   (unsigned long)(millis() - started), (int)WiFi.status());
   }
 
+  // Without the watchdog a router that boots slower than the ESP (e.g. after a
+  // power cut) would leave the setup AP running until a manual reset.
+  watchdogEnabled = networkWatchdog && !directWifi && wifiSettings.ssid[0];
   if (!directWifi && WiFi.status() == WL_CONNECTED) {
-    Serial.println("[BOOT] v18 | Wi-Fi mode=STA");
+    Serial.println("[BOOT] v19 | Wi-Fi mode=STA");
   } else {
-    // Keep station support for scans, but stop connection attempts in setup mode.
-    WiFi.setAutoReconnect(false);
-    WiFi.disconnect();
-    WiFi.mode(WIFI_AP_STA);
-    if (!WiFi.softAP("ESP32-CAM-teszt", adminPassword)) {
+    // Keep station support for scans, but stop the core's connection attempts in
+    // setup mode; the watchdog retries the router while nobody is on the AP.
+    if (!startAccessPoint()) {
       phase.store(SERVER_ERROR);
       Serial.println("[BOOT] Access point start failed.");
       return;
     }
-    Serial.printf("[BOOT] v18 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
-                  directWifi ? "direct AP" : "setup AP", adminPassword);
+    watchdogState.apBe = true;  // So the watchdog turns it off once the router works.
+    Serial.printf("[BOOT] v19 | Wi-Fi mode=%s | SSID=%s | admin password: %s\n",
+                  directWifi ? "direct AP" : "setup AP", apSsid, adminPassword);
     Serial.print("Konfiguráció: http://");
     Serial.print(WiFi.softAPIP());
     Serial.println("/config");
@@ -831,6 +926,7 @@ void loop() {
     }
   }
   processTestPings();
+  runNetworkWatchdog();
   if (restartPending.load() && int32_t(millis() - restartAt.load()) >= 0) ESP.restart();
   if (otaStarted && !restartPending.load()) ArduinoOTA.handle();
   delay(10);
