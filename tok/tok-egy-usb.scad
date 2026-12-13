@@ -9,6 +9,9 @@ lens_diameter = 7;
 wall = 2;
 floor = 2;
 lid_thickness = 2.4;
+lip_height = 2;
+lip_thickness = 1.2;
+lip_clearance = 0.45; // Oldalankent, a belso faltol.
 board_clearance = 0.4;
 underside_clearance = 1.2;
 top_clearance = 0.6;
@@ -16,7 +19,7 @@ top_clearance = 0.6;
 // Az USB-C aljzatok kozepe a bal NYAK-eltol, a foto alapjan becsulve.
 usb_side = "right"; // [left, right]
 usb_left_x = 7;
-usb_right_x = 21;
+usb_right_x = 19;
 usb_x = usb_side == "left" ? usb_left_x : usb_right_x;
 covered_usb_x = usb_side == "left" ? usb_right_x : usb_left_x;
 covered_usb_wall = 0.9;
@@ -85,12 +88,25 @@ module base() {
     }
 }
 
+module lid_lip() {
+    edge = -board_clearance + lip_clearance;
+    width = board_width - 2 * edge;
+    length = board_length - 2 * edge;
+    difference() {
+        translate([edge, edge, lid_thickness - eps])
+            cube([width, length, lip_height + eps]);
+        translate([edge + lip_thickness, edge + lip_thickness, lid_thickness - 2 * eps])
+            cube([width - 2 * lip_thickness, length - 2 * lip_thickness, lip_height + 3 * eps]);
+    }
+}
+
 // A fedel kulso felulete fekszik a targyasztalon.
 module lid() {
     difference() {
         union() {
             translate([outer_x, outer_y, 0])
                 cube([outer_w, outer_l, lid_thickness]);
+            lid_lip();
             screw_positions() cylinder(h = lid_thickness, r = boss_radius);
         }
 
