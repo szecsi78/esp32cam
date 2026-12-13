@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 
 // Set false to use the saved router credentials on startup.
 constexpr bool directWifi = false;
@@ -47,6 +48,33 @@ constexpr uint32_t fastCaptureIntervalMs = 1000;
 constexpr uint32_t slowCaptureIntervalMs = 10000;
 std::atomic<uint32_t> captureIntervalMs{fastCaptureIntervalMs};
 TaskHandle_t captureTask = nullptr;
+constexpr uint8_t testRunCount = 6;
+constexpr uint8_t fastPingCount = 5;
+constexpr uint32_t fastPingLimitMs = 30;
+constexpr uint32_t testDeadlineMs = 240000;
+constexpr uint32_t pingFailure = UINT32_MAX;
+
+struct RunResult {
+  uint32_t periodMs;
+  uint32_t recoveryMs;
+  uint16_t pings;
+  uint16_t timeouts;
+  bool badStart;
+  bool recovered;
+};
+struct TestRun {
+  bool active;
+  uint8_t completed;
+  RunResult results[testRunCount];
+};
+struct PingSample {
+  uint32_t atMs;
+  uint32_t rttMs;
+};
+TestRun testRun{};
+RunResult currentRun{};
+QueueHandle_t testPings = nullptr;
+uint8_t fastStreak = 0;
 constexpr size_t vgaJpegCapacity = 64 * 1024;
 constexpr size_t qvgaJpegCapacity = 24 * 1024;
 size_t jpegCapacity = 0;
@@ -116,10 +144,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v17</title>
+<title>ESP32-S3 kamerateszt v18</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v17 · <span id="resolution">időzített mintavétel</span></p>
+<p>Diagnosztika v18 · <span id="resolution">időzített mintavétel</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -490,11 +518,76 @@ esp_err_t startServer() {
 constexpr uint32_t pingIntervalMs = 2000;
 constexpr uint32_t pingTimeoutMs = 1000;
 
+void printRunResults() {
+  for (uint8_t i = 0; i < testRun.completed; ++i) {
+    const RunResult& result = testRun.results[i];
+    const char* initial = result.pings < fastPingCount ? "unknown" :
+                          result.badStart ? "slow" : "fast";
+    Serial.printf("[TEST] run=%u period_ms=%lu initial=%s pings=%u timeouts=%u "
+                  "recovered=%s recovery_ms=%lu\n",
+                  (unsigned)(i + 1), (unsigned long)result.periodMs, initial,
+                  (unsigned)result.pings, (unsigned)result.timeouts,
+                  result.recovered ? "yes" : "no", (unsigned long)result.recoveryMs);
+  }
+  Serial.printf("[TEST] completed=%u/%u active=%s\n", (unsigned)testRun.completed,
+                (unsigned)testRunCount, testRun.active ? "yes" : "no");
+}
+
+bool saveRunResults() {
+  if (settings.putBytes("ping-test", &testRun, sizeof(testRun)) == sizeof(testRun)) return true;
+  testRun.active = false;
+  Serial.println("[TEST] Results could not be saved.");
+  return false;
+}
+
+void restoreDefaultCapturePeriod() {
+  captureIntervalMs.store(fastCaptureIntervalMs);
+  if (captureTask != nullptr) xTaskNotifyGive(captureTask);
+}
+
+void finishTestRun() {
+  testRun.results[testRun.completed++] = currentRun;
+  testRun.active = testRun.completed < testRunCount;
+  const bool saved = saveRunResults();
+  printRunResults();
+  if (saved && testRun.active) scheduleRestart();
+  else restoreDefaultCapturePeriod();
+}
+
+void recordPing(uint32_t rttMs, uint32_t atMs) {
+  if (testPings == nullptr) return;
+  const PingSample sample{atMs, rttMs};
+  xQueueSend(testPings, &sample, 0);
+}
+
+void processTestPings() {
+  if (!testRun.active || restartPending.load()) return;
+  PingSample sample{};
+  while (xQueueReceive(testPings, &sample, 0) == pdTRUE) {
+    ++currentRun.pings;
+    if (sample.rttMs == pingFailure) ++currentRun.timeouts;
+    if (sample.rttMs < fastPingLimitMs) {
+      ++fastStreak;
+    } else {
+      fastStreak = 0;
+      if (currentRun.pings <= fastPingCount) currentRun.badStart = true;
+    }
+    if (fastStreak >= fastPingCount) {
+      currentRun.recovered = true;
+      currentRun.recoveryMs = sample.atMs;
+      finishTestRun();
+      return;
+    }
+  }
+  if (millis() >= testDeadlineMs) finishTestRun();
+}
+
 void onPingSuccess(esp_ping_handle_t session, void*) {
   const long long replyUs = esp_timer_get_time();
   uint32_t roundTripMs = 0;
   esp_ping_get_profile(session, ESP_PING_PROF_TIMEGAP,
                        &roundTripMs, sizeof(roundTripMs));
+  recordPing(roundTripMs, uint32_t(replyUs / 1000));
   Serial.printf("[PING] reply_us=%lld rtt_ms=%lu rssi_dbm=%ld\n",
                 replyUs, (unsigned long)roundTripMs,
                 (long)WiFi.RSSI());
@@ -502,6 +595,7 @@ void onPingSuccess(esp_ping_handle_t session, void*) {
 
 void onPingTimeout(esp_ping_handle_t, void*) {
   const long long callbackUs = esp_timer_get_time();
+  recordPing(pingFailure, uint32_t(callbackUs / 1000));
   const auto status = WiFi.status();
   Serial.printf("[PING] timeout_us=%lld limit_ms=%lu wifi=%d rssi_dbm=%ld\n",
                 callbackUs, (unsigned long)pingTimeoutMs, (int)status,
@@ -551,6 +645,26 @@ void setup() {
     Serial.println("[BOOT] Preferences open failed.");
     return;
   }
+  if (settings.getBytesLength("ping-test") == sizeof(testRun)) {
+    settings.getBytes("ping-test", &testRun, sizeof(testRun));
+    if (testRun.completed >= testRunCount) testRun.active = false;
+  }
+  if (testRun.active) {
+    currentRun.periodMs = (testRun.completed % 2 == 0) ?
+                          fastCaptureIntervalMs : slowCaptureIntervalMs;
+    captureIntervalMs.store(currentRun.periodMs);
+    testPings = xQueueCreate(16, sizeof(PingSample));
+    if (testPings == nullptr) {
+      testRun.active = false;
+      saveRunResults();
+      Serial.println("[TEST] Ping queue allocation failed.");
+    } else {
+      Serial.printf("[TEST] starting run=%u/%u period_ms=%lu\n",
+                    (unsigned)(testRun.completed + 1), (unsigned)testRunCount,
+                    (unsigned long)currentRun.periodMs);
+    }
+  }
+  Serial.println("[TEST] Send a to start, x to stop, r to print results.");
   if (settings.getBytesLength("wifi") == sizeof(wifiSettings)) {
     settings.getBytes("wifi", &wifiSettings, sizeof(wifiSettings));
     wifiSettings.ssid[32] = 0;
@@ -593,7 +707,7 @@ void setup() {
   }
 
   if (!directWifi && WiFi.status() == WL_CONNECTED) {
-    Serial.println("[BOOT] v17 | Wi-Fi mode=STA");
+    Serial.println("[BOOT] v18 | Wi-Fi mode=STA");
   } else {
     // Keep station support for scans, but stop connection attempts in setup mode.
     WiFi.setAutoReconnect(false);
@@ -604,7 +718,7 @@ void setup() {
       Serial.println("[BOOT] Access point start failed.");
       return;
     }
-    Serial.printf("[BOOT] v17 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
+    Serial.printf("[BOOT] v18 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
                   directWifi ? "direct AP" : "setup AP", adminPassword);
     Serial.print("Konfiguráció: http://");
     Serial.print(WiFi.softAPIP());
@@ -693,7 +807,22 @@ void loop() {
   wasConnected = connected;
   while (Serial.available()) {
     const int command = Serial.read();
-    if (captureTask != nullptr && (command == '1' || command == '0')) {
+    if (command == 'r') {
+      printRunResults();
+    } else if (command == 'x' && testRun.active) {
+      testRun.active = false;
+      if (saveRunResults()) restartPending.store(false);
+      restoreDefaultCapturePeriod();
+      printRunResults();
+    } else if (command == 'a' && !testRun.active && !restartPending.load()) {
+      if (captureTask == nullptr || !connected) {
+        Serial.println("[TEST] Camera and router connection required.");
+      } else {
+        testRun = {};
+        testRun.active = true;
+        if (saveRunResults()) scheduleRestart();
+      }
+    } else if (!testRun.active && captureTask != nullptr && (command == '1' || command == '0')) {
       const uint32_t period = command == '1' ? fastCaptureIntervalMs : slowCaptureIntervalMs;
       captureIntervalMs.store(period);
       Serial.printf("[CAM] changed_us=%lld period_ms=%lu\n",
@@ -701,6 +830,7 @@ void loop() {
       xTaskNotifyGive(captureTask);
     }
   }
+  processTestPings();
   if (restartPending.load() && int32_t(millis() - restartAt.load()) >= 0) ESP.restart();
   if (otaStarted && !restartPending.load()) ArduinoOTA.handle();
   delay(10);
