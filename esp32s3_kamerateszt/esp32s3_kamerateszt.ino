@@ -110,10 +110,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v13</title>
+<title>ESP32-S3 kamerateszt v14</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v13 · <span id="resolution">1 kép/mp</span></p>
+<p>Diagnosztika v14 · <span id="resolution">1 kép/mp</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -531,7 +531,7 @@ void setup() {
   }
   String password = settings.getString("admin", "");
   if (password.length() != 16) {
-    WiFi.mode(WIFI_AP_STA);
+    WiFi.mode(WIFI_STA);
     snprintf(adminPassword, sizeof(adminPassword), "%08lx%08lx",
              (unsigned long)esp_random(), (unsigned long)esp_random());
     if (settings.putString("admin", adminPassword) != 16) {
@@ -550,19 +550,39 @@ void setup() {
            reinterpret_cast<const char*>(encoded));
 
   phase.store(WIFI_CONNECT);
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-  if (!WiFi.softAP("ESP32-CAM-teszt", adminPassword)) {
-    phase.store(SERVER_ERROR);
-    Serial.println("[BOOT] Access point start failed.");
-    return;
+
+  constexpr uint32_t wifiConnectTimeoutMs = 30000;
+  if (wifiSettings.ssid[0]) {
+    const uint32_t started = millis();
+    WiFi.begin(wifiSettings.ssid, wifiSettings.password);
+    while (WiFi.status() != WL_CONNECTED && millis() - started < wifiConnectTimeoutMs) {
+      delay(250);
+    }
+    Serial.printf("[Wi-Fi] STA startup: %lu ms | status=%d\n",
+                  (unsigned long)(millis() - started), (int)WiFi.status());
   }
-  Serial.printf("[BOOT] v13 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
-  Serial.print("Konfiguráció: http://");
-  Serial.print(WiFi.softAPIP());
-  Serial.println("/config");
-  if (wifiSettings.ssid[0]) WiFi.begin(wifiSettings.ssid, wifiSettings.password);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("[BOOT] v14 | Wi-Fi mode=STA");
+  } else {
+    // Keep station support for scans, but stop connection attempts in setup mode.
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect();
+    WiFi.mode(WIFI_AP_STA);
+    if (!WiFi.softAP("ESP32-CAM-teszt", adminPassword)) {
+      phase.store(SERVER_ERROR);
+      Serial.println("[BOOT] Access point start failed.");
+      return;
+    }
+    Serial.printf("[BOOT] v14 | Wi-Fi mode=setup AP | SSID=ESP32-CAM-teszt | admin password: %s\n",
+                  adminPassword);
+    Serial.print("Konfiguráció: http://");
+    Serial.print(WiFi.softAPIP());
+    Serial.println("/config");
+  }
 
   ArduinoOTA.setHostname("esp32-cam");
   ArduinoOTA.setPassword(adminPassword);
@@ -632,6 +652,8 @@ void loop() {
   static bool pingStarted = false;
   const bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
+    Serial.printf("[Wi-Fi] BSSID=%s channel=%ld RSSI=%ld dBm\n",
+                  WiFi.BSSIDstr().c_str(), (long)WiFi.channel(), (long)WiFi.RSSI());
     Serial.print("Router felőli konfiguráció: http://");
     Serial.print(WiFi.localIP());
     Serial.println("/config");
