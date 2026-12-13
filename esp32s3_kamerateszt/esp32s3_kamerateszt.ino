@@ -1,4 +1,8 @@
 #include <WiFi.h>
+#include <Preferences.h>
+#include <Update.h>
+#include "esp_ota_ops.h"
+#include "mbedtls/base64.h"
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_system.h"
@@ -10,10 +14,16 @@
 #include <cstring>
 #include "freertos/semphr.h"
 
-const char* wifiName = "WIFI_NEVE";
-const char* wifiPassword = "WIFI_JELSZAVA";
-constexpr bool directWifiTest = true; // false: use the home router again
-constexpr uint8_t directWifiChannel = 1;
+struct WifiSettings {
+  char ssid[33];
+  char password[65];
+};
+WifiSettings wifiSettings{};
+Preferences settings;
+char adminPassword[17];
+char expectedAuthorization[64];
+std::atomic<bool> restartPending{false};
+std::atomic<uint32_t> restartAt{0};
 
 enum Phase : uint32_t {
   STARTUP, CAMERA_INIT, CAMERA_ERROR, WIFI_CONNECT, SERVER_ERROR,
@@ -97,9 +107,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v10</title>
+<title>ESP32-S3 kamerateszt v11</title>
 <h1>ESP32-S3 kamerakép</h1>
-<p>Diagnosztika v10 · 320 × 240 · 1 kép/mp</p>
+<p><a href="/config">Wi-Fi beállítások és firmware-frissítés</a></p>
+<p>Diagnosztika v11 · 320 × 240 · 1 kép/mp</p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -189,6 +200,10 @@ void captureSnapshots(void*) {
 esp_err_t serveFrame(httpd_req_t* request) {
   size_t length = 0;
   uint32_t ageMs = 0;
+  if (jpegLock == nullptr) {
+    httpd_resp_set_status(request, "503 Service Unavailable");
+    return httpd_resp_sendstr(request, "Camera unavailable");
+  }
   if (xSemaphoreTake(jpegLock, pdMS_TO_TICKS(20)) == pdTRUE) {
     if (latestLength != 0) {
       ageMs = frameAgeMs(latestTimestampUs);
@@ -223,11 +238,228 @@ esp_err_t serveFrame(httpd_req_t* request) {
   return result;
 }
 
+static const char configPage[] = R"HTML(
+<!doctype html>
+<html lang="hu">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-CAM beállítások</title>
+<h1>ESP32-CAM beállítások</h1>
+<p><a href="/">Kamerakép</a></p>
+<h2>Wi-Fi</h2>
+<button id="scan">Hálózatok keresése</button>
+<form id="wifi">
+  <p><label>Elérhető hálózatok <select id="networks"><option value="">Indíts keresést</option></select></label></p>
+  <p><label>Hálózat neve <input id="ssid" required></label></p>
+  <p><label>Jelszó <input id="password" type="password" autocomplete="new-password"></label></p>
+  <button>Mentés és újraindítás</button>
+</form>
+<h2>Firmware-frissítés</h2>
+<form id="ota">
+  <p><label>Alkalmazásfájl (.bin) <input id="firmware" type="file" accept=".bin" required></label></p>
+  <button>Feltöltés és újraindítás</button>
+</form>
+<p id="status" role="status"></p>
+<script>
+  const byId = id => document.getElementById(id);
+  const statusLine = byId('status');
+  async function run(button, action) {
+    button.disabled = true;
+    try { await action(); }
+    catch (error) { statusLine.textContent = error.message; }
+    finally { button.disabled = false; }
+  }
+  async function post(url, body) {
+    const response = await fetch(url, {
+      method: 'POST', body,
+      headers: {'Content-Type': 'application/octet-stream', 'X-ESP-Config': '1'}
+    });
+    const message = await response.text();
+    if (!response.ok) throw new Error(message || 'HTTP ' + response.status);
+    statusLine.textContent = message;
+  }
+  byId('networks').onchange = event => {
+    if (event.target.value) byId('ssid').value = event.target.value;
+  };
+  byId('scan').onclick = event => run(event.currentTarget, async () => {
+    statusLine.textContent = 'Hálózatok keresése…';
+    for (let attempt = 0; attempt < 20; ++attempt) {
+      const response = await fetch('/config/scan', {cache: 'no-store'});
+      if (response.status === 202) {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        continue;
+      }
+      if (!response.ok) throw new Error(await response.text());
+      const names = (await response.text()).split('\n').filter(Boolean);
+      byId('networks').replaceChildren(...['', ...new Set(names)].map(name => {
+        const option = document.createElement('option');
+        option.value = name;
+        option.textContent = name || 'Válassz hálózatot';
+        return option;
+      }));
+      statusLine.textContent = names.length
+        ? 'Válassz a listából, vagy írd be a hálózat nevét.'
+        : 'Nem található hálózat. A nevet kézzel is beírhatod.';
+      return;
+    }
+    throw new Error('A keresés időtúllépést ért el.');
+  });
+  byId('wifi').onsubmit = event => {
+    event.preventDefault();
+    run(event.submitter, async () => {
+      const encoder = new TextEncoder();
+      const ssid = encoder.encode(byId('ssid').value);
+      const password = encoder.encode(byId('password').value);
+      if (!ssid.length || ssid.length > 32 || password.length > 64)
+        throw new Error('A hálózatnév legfeljebb 32, a jelszó 64 bájt lehet.');
+      await post('/config/wifi', new Blob([Uint8Array.of(ssid.length), ssid, password]));
+    });
+  };
+  byId('ota').onsubmit = event => {
+    event.preventDefault();
+    run(event.submitter, async () => {
+      statusLine.textContent = 'Firmware feltöltése, ne kapcsold ki az ESP-t…';
+      await post('/config/ota', byId('firmware').files[0]);
+    });
+  };
+</script>
+</html>
+)HTML";
+
+esp_err_t replyText(httpd_req_t* request, const char* status, const char* body) {
+  httpd_resp_set_status(request, status);
+  httpd_resp_set_type(request, "text/plain; charset=utf-8");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(request, body);
+}
+
+bool configAuthorized(httpd_req_t* request) {
+  char auth[64];
+  if (httpd_req_get_hdr_value_str(request, "Authorization", auth, sizeof(auth)) == ESP_OK &&
+      strcmp(auth, expectedAuthorization) == 0) return true;
+  httpd_resp_set_hdr(request, "WWW-Authenticate", "Basic realm=\"ESP32-CAM\"");
+  replyText(request, "401 Unauthorized", "Bejelentkezés szükséges.");
+  return false;
+}
+
+bool configWriteAllowed(httpd_req_t* request) {
+  if (!configAuthorized(request)) return false;
+  if (restartPending.load()) {
+    replyText(request, "409 Conflict", "Az ESP újraindítása folyamatban van.");
+    return false;
+  }
+  char header[4];
+  if (httpd_req_get_hdr_value_str(request, "X-ESP-Config", header, sizeof(header)) == ESP_OK &&
+      strcmp(header, "1") == 0) return true;
+  replyText(request, "403 Forbidden", "A művelet a konfigurációs oldalról indítható.");
+  return false;
+}
+
+esp_err_t serveConfig(httpd_req_t* request) {
+  if (!configAuthorized(request)) return ESP_OK;
+  httpd_resp_set_type(request, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_send(request, configPage, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t scanWifi(httpd_req_t* request) {
+  if (!configAuthorized(request)) return ESP_OK;
+  int16_t count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_FAILED) count = WiFi.scanNetworks(true);
+  if (count == WIFI_SCAN_RUNNING) return replyText(request, "202 Accepted", "");
+  if (count < 0) return replyText(request, "503 Service Unavailable", "A keresés nem indult el.");
+
+  String names;
+  for (int16_t i = 0; i < count; ++i) {
+    const String name = WiFi.SSID(i);
+    if (name.length() && name.indexOf('\n') < 0 && name.indexOf('\r') < 0) {
+      names += name;
+      names += '\n';
+    }
+  }
+  WiFi.scanDelete();
+  return replyText(request, "200 OK", names.c_str());
+}
+
+void scheduleRestart() {
+  restartAt.store(millis() + 1500);
+  restartPending.store(true);
+}
+
+esp_err_t saveWifi(httpd_req_t* request) {
+  if (!configWriteAllowed(request)) return ESP_FAIL;
+  uint8_t body[97];
+  const size_t size = request->content_len;
+  if (size < 2 || size > sizeof(body)) {
+    replyText(request, "400 Bad Request", "Érvénytelen Wi-Fi-adatok.");
+    return ESP_FAIL;
+  }
+  size_t received = 0;
+  while (received < size) {
+    const int n = httpd_req_recv(request, reinterpret_cast<char*>(body + received), size - received);
+    if (n <= 0) return ESP_FAIL;
+    received += n;
+  }
+  const size_t ssidLength = body[0];
+  if (!ssidLength || ssidLength > 32 || ssidLength > size - 1 ||
+      size - 1 - ssidLength > 64 || memchr(body + 1, 0, size - 1)) {
+    return replyText(request, "400 Bad Request", "Érvénytelen hálózatnév vagy jelszó.");
+  }
+  const size_t passwordLength = size - 1 - ssidLength;
+  if (passwordLength > 0 && passwordLength < 8) {
+    return replyText(request, "400 Bad Request", "A Wi-Fi-jelszó legyen legalább 8 bájt.");
+  }
+  WifiSettings next{};
+  memcpy(next.ssid, body + 1, ssidLength);
+  memcpy(next.password, body + 1 + ssidLength, passwordLength);
+  if (settings.putBytes("wifi", &next, sizeof(next)) != sizeof(next)) {
+    return replyText(request, "500 Internal Server Error", "A mentés nem sikerült.");
+  }
+  const esp_err_t result = replyText(request, "200 OK", "Mentve. Az ESP újraindul.");
+  scheduleRestart();
+  return result;
+}
+
+esp_err_t uploadFirmware(httpd_req_t* request) {
+  if (!configWriteAllowed(request)) return ESP_FAIL;
+  const esp_partition_t* partition = esp_ota_get_next_update_partition(nullptr);
+  const size_t size = request->content_len;
+  if (partition == nullptr || size == 0 || size > partition->size) {
+    replyText(request, "400 Bad Request", "Nincs megfelelő méretű OTA-partíció, vagy hibás a fájlméret.");
+    return ESP_FAIL;
+  }
+  if (!Update.begin(size, U_FLASH)) {
+    replyText(request, "500 Internal Server Error", "Az OTA-frissítés nem indult el.");
+    return ESP_FAIL;
+  }
+  uint8_t chunk[1024];
+  size_t remaining = size;
+  while (remaining > 0) {
+    const size_t limit = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    const int n = httpd_req_recv(request, reinterpret_cast<char*>(chunk), limit);
+    if (n <= 0 || Update.write(chunk, n) != static_cast<size_t>(n)) {
+      Update.abort();
+      replyText(request, "500 Internal Server Error", "A feltöltés megszakadt. Az eredeti firmware fut tovább.");
+      return ESP_FAIL;
+    }
+    remaining -= n;
+  }
+  if (!Update.end()) {
+    Update.abort();
+    return replyText(request, "400 Bad Request", "A firmware ellenőrzése vagy aktiválása sikertelen.");
+  }
+  const esp_err_t result = replyText(request, "200 OK", "Frissítés kész. Az ESP újraindul.");
+  scheduleRestart();
+  return result;
+}
+
 esp_err_t startServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.recv_wait_timeout = 2;
   config.send_wait_timeout = 2;
   config.lru_purge_enable = true;
+  config.max_uri_handlers = 8;
+  config.stack_size = 8192;
   httpd_handle_t server = nullptr;
 
   esp_err_t error = httpd_start(&server, &config);
@@ -250,6 +482,16 @@ esp_err_t startServer() {
   error = httpd_register_uri_handler(server, &root);
   if (error == ESP_OK) error = httpd_register_uri_handler(server, &image);
   if (error == ESP_OK) error = httpd_register_uri_handler(server, &ping);
+  const httpd_uri_t configRoutes[] = {
+    {"/config", HTTP_GET, serveConfig, nullptr},
+    {"/config/scan", HTTP_GET, scanWifi, nullptr},
+    {"/config/wifi", HTTP_POST, saveWifi, nullptr},
+    {"/config/ota", HTTP_POST, uploadFirmware, nullptr}
+  };
+  for (const auto& route : configRoutes) {
+    if (error != ESP_OK) break;
+    error = httpd_register_uri_handler(server, &route);
+  }
   if (error != ESP_OK) httpd_stop(server);
   return error;
 }
@@ -314,67 +556,91 @@ void setup() {
     Serial.println("[BOOT] Heartbeat task creation failed");
   }
 
-  phase.store(CAMERA_INIT);
-  camera_config_t camera = cameraConfig();
-  Serial.printf("[CAM] XCLK: %lu Hz\n", (unsigned long)camera.xclk_freq_hz);
-  esp_err_t error = esp_camera_init(&camera);
-  if (error != ESP_OK) {
-    phase.store(CAMERA_ERROR);
-    Serial.printf("[BOOT] Camera init failed: 0x%x\n", (unsigned)error);
+  WiFi.persistent(false);
+  if (!settings.begin("esp-cam", false)) {
+    Serial.println("[BOOT] Preferences open failed.");
     return;
   }
-
-  phase.store(WIFI_CONNECT);
-  IPAddress cameraAddress;
-  if (directWifiTest) {
-    WiFi.mode(WIFI_AP);
-    char passphrase[17];
-    snprintf(passphrase, sizeof(passphrase), "%08lx%08lx",
+  if (settings.getBytesLength("wifi") == sizeof(wifiSettings)) {
+    settings.getBytes("wifi", &wifiSettings, sizeof(wifiSettings));
+    wifiSettings.ssid[32] = 0;
+    wifiSettings.password[64] = 0;
+  }
+  String password = settings.getString("admin", "");
+  if (password.length() != 16) {
+    WiFi.mode(WIFI_AP_STA);
+    snprintf(adminPassword, sizeof(adminPassword), "%08lx%08lx",
              (unsigned long)esp_random(), (unsigned long)esp_random());
-    if (!WiFi.softAP("ESP32-CAM-teszt", passphrase, directWifiChannel)) {
-      phase.store(SERVER_ERROR);
-      Serial.println("[BOOT] Direct Wi-Fi start failed");
+    if (settings.putString("admin", adminPassword) != 16) {
+      Serial.println("[BOOT] Cannot save AP/admin password.");
       return;
     }
-    cameraAddress = WiFi.softAPIP();
-    Serial.printf("[BOOT] diagnostics=v10 mode=AP channel=%u SSID=ESP32-CAM-teszt password=%s\n",
-                  (unsigned)directWifiChannel, passphrase);
   } else {
-    WiFi.mode(WIFI_STA);
-    const bool sleepDisabled = WiFi.setSleep(false);
-    Serial.printf("[BOOT] diagnostics=v10 mode=STA wifi_sleep_disabled=%s\n",
-                  sleepDisabled ? "yes" : "no");
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(wifiName, wifiPassword);
-    while (WiFi.status() != WL_CONNECTED) delay(250);
-    cameraAddress = WiFi.localIP();
-    startGatewayPing(WiFi.gatewayIP());
+    password.toCharArray(adminPassword, sizeof(adminPassword));
   }
+  const String userPass = String("admin:") + adminPassword;
+  unsigned char encoded[48] = {};
+  size_t encodedLength = 0;
+  if (mbedtls_base64_encode(encoded, sizeof(encoded), &encodedLength,
+      reinterpret_cast<const unsigned char*>(userPass.c_str()), userPass.length()) != 0) return;
+  snprintf(expectedAuthorization, sizeof(expectedAuthorization), "Basic %s",
+           reinterpret_cast<const char*>(encoded));
 
-  jpegLock = xSemaphoreCreateMutex();
-  if (jpegLock == nullptr ||
-      xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, nullptr) != pdPASS) {
-    phase.store(CAMERA_ERROR);
-    if (jpegLock != nullptr) {
-      vSemaphoreDelete(jpegLock);
-      jpegLock = nullptr;
-    }
-    esp_camera_deinit();
-    Serial.println("[BOOT] Snapshot task or mutex creation failed");
+  phase.store(WIFI_CONNECT);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  if (!WiFi.softAP("ESP32-CAM-teszt", adminPassword)) {
+    phase.store(SERVER_ERROR);
+    Serial.println("[BOOT] Access point start failed.");
     return;
   }
+  Serial.printf("[BOOT] v11 | AP: ESP32-CAM-teszt | admin password: %s\n", adminPassword);
+  Serial.print("Konfiguráció: http://");
+  Serial.print(WiFi.softAPIP());
+  Serial.println("/config");
+  if (wifiSettings.ssid[0]) WiFi.begin(wifiSettings.ssid, wifiSettings.password);
 
-  phase.store(IDLE);
-  error = startServer();
+  phase.store(CAMERA_INIT);
+  camera_config_t camera = cameraConfig();
+  const esp_err_t cameraError = esp_camera_init(&camera);
+  if (cameraError == ESP_OK) {
+    jpegLock = xSemaphoreCreateMutex();
+    if (jpegLock == nullptr ||
+        xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, nullptr) != pdPASS) {
+      if (jpegLock != nullptr) {
+        vSemaphoreDelete(jpegLock);
+        jpegLock = nullptr;
+      }
+      esp_camera_deinit();
+      Serial.println("[BOOT] Snapshot task or mutex creation failed.");
+    }
+  } else {
+    Serial.printf("[BOOT] Camera init failed: 0x%x\n", (unsigned)cameraError);
+  }
+
+  phase.store(jpegLock ? IDLE : CAMERA_ERROR);
+  const esp_err_t error = startServer();
   if (error != ESP_OK) {
     phase.store(SERVER_ERROR);
     Serial.printf("[BOOT] HTTP server start failed: 0x%x\n", (unsigned)error);
-    return;
   }
-  Serial.print("Kamera címe: http://");
-  Serial.println(cameraAddress);
 }
 
 void loop() {
-  delay(1000);
+  static bool wasConnected = false;
+  static bool pingStarted = false;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !wasConnected) {
+    Serial.print("Router felőli konfiguráció: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/config");
+    if (!pingStarted) {
+      startGatewayPing(WiFi.gatewayIP());
+      pingStarted = true;
+    }
+  }
+  wasConnected = connected;
+  if (restartPending.load() && int32_t(millis() - restartAt.load()) >= 0) ESP.restart();
+  delay(100);
 }
