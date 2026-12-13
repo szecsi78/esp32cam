@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include "esp_wifi.h"
 #include <Preferences.h>
 #include <ArduinoOTA.h>
 #include "mbedtls/base64.h"
@@ -110,10 +111,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v14</title>
+<title>ESP32-S3 kamerateszt v15</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v14 · <span id="resolution">1 kép/mp</span></p>
+<p>Diagnosztika v15 · <span id="resolution">1 kép/mp</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -556,6 +557,9 @@ void setup() {
 
   constexpr uint32_t wifiConnectTimeoutMs = 30000;
   if (wifiSettings.ssid[0]) {
+    const esp_err_t protocolError =
+        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+    Serial.printf("[Wi-Fi] 802.11b/g only: %s\n", esp_err_to_name(protocolError));
     const uint32_t started = millis();
     WiFi.begin(wifiSettings.ssid, wifiSettings.password);
     while (WiFi.status() != WL_CONNECTED && millis() - started < wifiConnectTimeoutMs) {
@@ -566,7 +570,7 @@ void setup() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("[BOOT] v14 | Wi-Fi mode=STA");
+    Serial.println("[BOOT] v15 | Wi-Fi mode=STA");
   } else {
     // Keep station support for scans, but stop connection attempts in setup mode.
     WiFi.setAutoReconnect(false);
@@ -577,7 +581,7 @@ void setup() {
       Serial.println("[BOOT] Access point start failed.");
       return;
     }
-    Serial.printf("[BOOT] v14 | Wi-Fi mode=setup AP | SSID=ESP32-CAM-teszt | admin password: %s\n",
+    Serial.printf("[BOOT] v15 | Wi-Fi mode=setup AP | SSID=ESP32-CAM-teszt | admin password: %s\n",
                   adminPassword);
     Serial.print("Konfiguráció: http://");
     Serial.print(WiFi.softAPIP());
