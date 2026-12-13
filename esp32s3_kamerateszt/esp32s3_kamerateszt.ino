@@ -15,7 +15,7 @@
 #include "freertos/semphr.h"
 
 // Set false to use the saved router credentials on startup.
-constexpr bool directWifi = true;
+constexpr bool directWifi = false;
 
 struct WifiSettings {
   char ssid[33];
@@ -43,7 +43,10 @@ std::atomic<uint32_t> framesSent{0};
 std::atomic<uint32_t> captureErrors{0};
 std::atomic<uint32_t> sendErrors{0};
 constexpr uint32_t maxFrameAgeMs = 1500;
-constexpr uint32_t captureIntervalMs = 1000;
+constexpr uint32_t fastCaptureIntervalMs = 1000;
+constexpr uint32_t slowCaptureIntervalMs = 10000;
+std::atomic<uint32_t> captureIntervalMs{fastCaptureIntervalMs};
+TaskHandle_t captureTask = nullptr;
 constexpr size_t vgaJpegCapacity = 64 * 1024;
 constexpr size_t qvgaJpegCapacity = 24 * 1024;
 size_t jpegCapacity = 0;
@@ -113,10 +116,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v16</title>
+<title>ESP32-S3 kamerateszt v17</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v16 · <span id="resolution">1 kép/mp</span></p>
+<p>Diagnosztika v17 · <span id="resolution">időzített mintavétel</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -124,7 +127,7 @@ static const char page[] = R"HTML(
   const statusLine = document.getElementById('status');
   camera.onload = () => {
     document.getElementById('resolution').textContent =
-      camera.naturalWidth + ' × ' + camera.naturalHeight + ' · 1 kép/mp';
+      camera.naturalWidth + ' × ' + camera.naturalHeight;
   };
   let previousUrl;
   async function refresh() {
@@ -176,34 +179,55 @@ uint32_t frameAgeMs(int64_t timestampUs) {
 }
 
 void captureSnapshots(void*) {
-  // Retain the single driver buffer until the next sample. The camera driver
-  // cannot continuously refill it while this task owns it.
+  // Retain the single driver buffer until the next sample.
   camera_fb_t* frame = nullptr;
   for (;;) {
+    const uint32_t periodMs = captureIntervalMs.load();
+    const int64_t startedUs = esp_timer_get_time();
     if (frame) esp_camera_fb_return(frame);
+
     captureBusy.store(true);
-    const uint32_t started = millis();
+    const int64_t captureStartUs = esp_timer_get_time();
     frame = esp_camera_fb_get();
-    lastCaptureMs.store(millis() - started);
+    const int64_t captureEndUs = esp_timer_get_time();
+    const uint32_t captureUs = captureEndUs - captureStartUs;
+    lastCaptureMs.store(captureUs / 1000);
     captureBusy.store(false);
 
-    if (frame == nullptr || frame->len == 0 || frame->len > jpegCapacity) {
+    int64_t copyStartUs = 0;
+    uint32_t copyUs = 0;
+    const size_t size = frame ? frame->len : 0;
+    const char* result = "ok";
+    if (size == 0 || size > jpegCapacity) {
       ++captureErrors;
+      result = "invalid";
     } else {
       const int64_t timestampUs = int64_t(frame->timestamp.tv_sec) * 1000000
                                 + frame->timestamp.tv_usec;
       if (frameAgeMs(timestampUs) > maxFrameAgeMs) {
         ++staleFrames;
+        result = "stale";
       } else {
         xSemaphoreTake(jpegLock, portMAX_DELAY);
-        memcpy(latestJpeg, frame->buf, frame->len);
-        latestLength = frame->len;
+        copyStartUs = esp_timer_get_time();
+        memcpy(latestJpeg, frame->buf, size);
+        copyUs = esp_timer_get_time() - copyStartUs;
+        latestLength = size;
         latestTimestampUs = timestampUs;
         xSemaphoreGive(jpegLock);
         ++framesCaptured;
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(captureIntervalMs));
+    Serial.printf("[CAM] period_ms=%lu capture_start_us=%lld capture_us=%lu "
+                  "copy_start_us=%lld copy_us=%lu bytes=%u result=%s\n",
+                  (unsigned long)periodMs, (long long)captureStartUs,
+                  (unsigned long)captureUs, (long long)copyStartUs,
+                  (unsigned long)copyUs, (unsigned)size, result);
+
+    const uint32_t elapsedMs = (esp_timer_get_time() - startedUs) / 1000;
+    const uint32_t waitMs = elapsedMs < periodMs ? periodMs - elapsedMs : 1;
+    const TickType_t waitTicks = pdMS_TO_TICKS(waitMs);
+    ulTaskNotifyTake(pdTRUE, waitTicks ? waitTicks : 1);
   }
 }
 
@@ -467,22 +491,21 @@ constexpr uint32_t pingIntervalMs = 2000;
 constexpr uint32_t pingTimeoutMs = 1000;
 
 void onPingSuccess(esp_ping_handle_t session, void*) {
+  const long long replyUs = esp_timer_get_time();
   uint32_t roundTripMs = 0;
   esp_ping_get_profile(session, ESP_PING_PROF_TIMEGAP,
                        &roundTripMs, sizeof(roundTripMs));
-  Serial.printf("[%lu ms] PING OK: %lu ms | RSSI: %ld dBm\n",
-                (unsigned long)millis(), (unsigned long)roundTripMs,
+  Serial.printf("[PING] reply_us=%lld rtt_ms=%lu rssi_dbm=%ld\n",
+                replyUs, (unsigned long)roundTripMs,
                 (long)WiFi.RSSI());
 }
 
 void onPingTimeout(esp_ping_handle_t, void*) {
+  const long long callbackUs = esp_timer_get_time();
   const auto status = WiFi.status();
-  Serial.printf("[%lu ms] PING TIMEOUT: %lu ms | Wi-Fi status: %d",
-                (unsigned long)millis(), (unsigned long)pingTimeoutMs, (int)status);
-  if (status == WL_CONNECTED) {
-    Serial.printf(" | RSSI: %ld dBm", (long)WiFi.RSSI());
-  }
-  Serial.println();
+  Serial.printf("[PING] timeout_us=%lld limit_ms=%lu wifi=%d rssi_dbm=%ld\n",
+                callbackUs, (unsigned long)pingTimeoutMs, (int)status,
+                status == WL_CONNECTED ? (long)WiFi.RSSI() : 0L);
 }
 
 void startGatewayPing(const IPAddress& gateway) {
@@ -570,7 +593,7 @@ void setup() {
   }
 
   if (!directWifi && WiFi.status() == WL_CONNECTED) {
-    Serial.println("[BOOT] v16 | Wi-Fi mode=STA");
+    Serial.println("[BOOT] v17 | Wi-Fi mode=STA");
   } else {
     // Keep station support for scans, but stop connection attempts in setup mode.
     WiFi.setAutoReconnect(false);
@@ -581,7 +604,7 @@ void setup() {
       Serial.println("[BOOT] Access point start failed.");
       return;
     }
-    Serial.printf("[BOOT] v16 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
+    Serial.printf("[BOOT] v17 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
                   directWifi ? "direct AP" : "setup AP", adminPassword);
     Serial.print("Konfiguráció: http://");
     Serial.print(WiFi.softAPIP());
@@ -622,8 +645,9 @@ void setup() {
     if (cameraError == ESP_OK) {
       jpegLock = xSemaphoreCreateMutex();
       if (jpegLock != nullptr &&
-          xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, nullptr) == pdPASS) {
+          xTaskCreate(captureSnapshots, "snapshots", 4096, nullptr, 1, &captureTask) == pdPASS) {
         Serial.printf("[CAM] Resolution: %s\n", useVga ? "640x480" : "320x240");
+        Serial.println("[CAM] Send 1 for 1 s or 0 for 10 s between captures.");
       } else {
         if (jpegLock != nullptr) vSemaphoreDelete(jpegLock);
         jpegLock = nullptr;
@@ -667,6 +691,16 @@ void loop() {
     }
   }
   wasConnected = connected;
+  while (Serial.available()) {
+    const int command = Serial.read();
+    if (captureTask != nullptr && (command == '1' || command == '0')) {
+      const uint32_t period = command == '1' ? fastCaptureIntervalMs : slowCaptureIntervalMs;
+      captureIntervalMs.store(period);
+      Serial.printf("[CAM] changed_us=%lld period_ms=%lu\n",
+                    (long long)esp_timer_get_time(), (unsigned long)period);
+      xTaskNotifyGive(captureTask);
+    }
+  }
   if (restartPending.load() && int32_t(millis() - restartAt.load()) >= 0) ESP.restart();
   if (otaStarted && !restartPending.load()) ArduinoOTA.handle();
   delay(10);
