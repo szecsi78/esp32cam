@@ -1,4 +1,6 @@
 #include <WiFi.h>
+#include "img_converters.h"
+#include "meter_ocr.h"
 #include "esp32-hal-rgb-led.h"
 #include <Preferences.h>
 #include <ArduinoOTA.h>
@@ -107,6 +109,8 @@ SemaphoreHandle_t jpegLock = nullptr;
 uint8_t* latestJpeg = nullptr;
 uint8_t* outgoingJpeg = nullptr; // Used only by the single HTTP server task.
 size_t latestLength = 0;
+int latestWidth = 0;
+int latestHeight = 0;
 int64_t latestTimestampUs = 0;
 std::atomic<uint32_t> framesCaptured{0};
 std::atomic<bool> captureBusy{false};
@@ -171,6 +175,7 @@ static const char page[] = R"HTML(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ESP32-S3 kamerateszt v19</title>
 <h1>ESP32-S3 kamerakép</h1>
+<p><a href="/leolvasas">Vízóra leolvasása</a></p>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
 <p>Diagnosztika v19 · <span id="resolution">időzített mintavétel</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
@@ -266,6 +271,8 @@ void captureSnapshots(void*) {
         memcpy(latestJpeg, frame->buf, size);
         copyUs = esp_timer_get_time() - copyStartUs;
         latestLength = size;
+        latestWidth = frame->width;
+        latestHeight = frame->height;
         latestTimestampUs = timestampUs;
         xSemaphoreGive(jpegLock);
         ++framesCaptured;
@@ -498,6 +505,178 @@ esp_err_t saveWifi(httpd_req_t* request) {
   return result;
 }
 
+static const char meterPage[] = R"HTML(
+<!doctype html>
+<html lang="hu">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vízóra leolvasása</title>
+<h1>Vízóra leolvasása</h1>
+<p><a href="/">Kamerakép</a></p>
+<p>Keretbe húzással jelöld ki az öt számjegyet. A m³ felirat és a számsor felső és alsó keretvonala maradjon a kijelölésen kívül.</p>
+<p><label><input id="mirror" type="checkbox" checked> Tükrözött a kamerakép</label></p>
+<p><button id="sample">Új minta</button> <button id="read" disabled>Friss kép leolvasása</button></p>
+<style>
+canvas { max-width: 100%; height: auto; touch-action: none; }
+output { display: block; font-size: 1.4rem; margin-block: .6rem; }
+</style>
+<canvas id="view" width="640" height="480" aria-label="Kamerakép és kijelölés"></canvas>
+<output id="result" aria-live="polite"></output>
+<script>
+  const byId = id => document.getElementById(id);
+  const canvas = byId('view');
+  const ctx = canvas.getContext('2d');
+  const result = byId('result');
+  const readButton = byId('read');
+  let sample, start, roi, pending = false;
+  function refreshSelection() {
+    if (!sample) return;
+    ctx.drawImage(sample, 0, 0);
+    if (!roi) return;
+    ctx.strokeStyle = '#ffcc00';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(roi.x, roi.y, roi.w, roi.h);
+  }
+  function point(event) {
+    const box = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(canvas.width, Math.round((event.clientX - box.left) * canvas.width / box.width))),
+      y: Math.max(0, Math.min(canvas.height, Math.round((event.clientY - box.top) * canvas.height / box.height)))
+    };
+  }
+  canvas.onpointerdown = event => {
+    if (!sample || pending) return;
+    canvas.setPointerCapture(event.pointerId);
+    start = point(event);
+    roi = null;
+    readButton.disabled = true;
+    refreshSelection();
+  };
+  canvas.onpointermove = event => {
+    if (!start) return;
+    const end = point(event);
+    roi = {x:Math.min(start.x,end.x),y:Math.min(start.y,end.y),
+           w:Math.abs(start.x-end.x),h:Math.abs(start.y-end.y)};
+    refreshSelection();
+  };
+  canvas.onpointerup = event => {
+    if (!start) return;
+    canvas.onpointermove(event);
+    start = null;
+    readButton.disabled = roi.w < 40 || roi.h < 10;
+  };
+  canvas.onpointercancel = () => { start = null; roi = null; readButton.disabled = true; refreshSelection(); };
+  async function loadSample() {
+    start = null;
+    pending = true;
+    byId('sample').disabled = true;
+    readButton.disabled = true;
+    result.textContent = 'Képminta letöltése…';
+    try {
+      const response = await fetch('/kep', {cache:'no-store'});
+      if (!response.ok) throw new Error('Nincs elérhető friss kép.');
+      const bitmap = await createImageBitmap(await response.blob());
+      if (sample) sample.close();
+      sample = bitmap;
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) roi = null;
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      refreshSelection();
+      result.textContent = '';
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      pending = false;
+      byId('sample').disabled = false;
+      readButton.disabled = !roi || roi.w < 40 || roi.h < 10;
+    }
+  }
+  byId('sample').onclick = loadSample;
+  readButton.onclick = async () => {
+    pending = true;
+    readButton.disabled = true;
+    byId('sample').disabled = true;
+    result.textContent = 'Leolvasás…';
+    try {
+      const query = new URLSearchParams({...roi, m: byId('mirror').checked ? 1 : 0});
+      const response = await fetch('/meres?' + query, {cache:'no-store'});
+      if (!response.ok) throw new Error(await response.text());
+      const reading = await response.json();
+      result.textContent = reading.certain
+        ? reading.digits + ' m³'
+        : 'Bizonytalan leolvasás: ' + reading.digits + '. Ellenőrizd a kijelölést és az élességet.';
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      pending = false;
+      readButton.disabled = false;
+      byId('sample').disabled = false;
+    }
+  };
+  loadSample();
+</script>
+</html>
+)HTML";
+
+esp_err_t serveMeterPage(httpd_req_t* request) {
+  httpd_resp_set_type(request, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_send(request, meterPage, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t readMeter(httpd_req_t* request) {
+  char query[80];
+  meter_ocr::Rect roi{};
+  int mirror = 0, consumed = 0;
+  if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+      sscanf(query, "x=%3d&y=%3d&w=%3d&h=%3d&m=%1d%n",
+             &roi.x, &roi.y, &roi.w, &roi.h, &mirror, &consumed) != 5 ||
+      query[consumed] != '\0' || roi.x < 0 || roi.y < 0 || roi.w < 40 || roi.h < 10 ||
+      (mirror != 0 && mirror != 1)) {
+    return replyText(request, "400 Bad Request", "Jelöld ki az öt számjegyet.");
+  }
+
+  size_t length = 0;
+  int width = 0, height = 0;
+  if (jpegLock != nullptr && xSemaphoreTake(jpegLock, pdMS_TO_TICKS(20)) == pdTRUE) {
+    if (latestLength && frameAgeMs(latestTimestampUs) <= maxFrameAgeMs) {
+      length = latestLength;
+      width = latestWidth;
+      height = latestHeight;
+      memcpy(outgoingJpeg, latestJpeg, length);
+    }
+    xSemaphoreGive(jpegLock);
+  }
+  if (!length) return replyText(request, "503 Service Unavailable", "Nincs friss kép. Próbáld újra.");
+  if (width <= 0 || width > 640 || height <= 0 || height > 480 ||
+      roi.x + roi.w > width || roi.y + roi.h > height) {
+    return replyText(request, "400 Bad Request", "A kijelölés kívül esik a képen. Kérj új mintát.");
+  }
+
+  uint8_t* rgb = static_cast<uint8_t*>(
+      heap_caps_malloc(size_t(width) * height * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (rgb == nullptr) return replyText(request, "503 Service Unavailable", "A leolvasáshoz elérhető PSRAM szükséges.");
+  const int64_t started = esp_timer_get_time();
+  if (!fmt2rgb888(outgoingJpeg, length, PIXFORMAT_JPEG, rgb)) {
+    free(rgb);
+    return replyText(request, "500 Internal Server Error", "A JPEG dekódolása sikertelen.");
+  }
+  meter_ocr::Match matches[5];
+  const bool certain = meter_ocr::read(rgb, width, roi, mirror != 0, matches);
+  free(rgb);
+
+  char digits[6]{};
+  for (int i = 0; i < 5; ++i) digits[i] = matches[i].digit;
+  const unsigned long elapsedMs = (esp_timer_get_time() - started) / 1000;
+  Serial.printf("[OCR] digits=%s certain=%d decode_and_read_ms=%lu\n", digits, (int)certain, elapsedMs);
+  char response[96];
+  snprintf(response, sizeof(response), "{\"digits\":\"%s\",\"certain\":%s,\"ms\":%lu}",
+           digits, certain ? "true" : "false", elapsedMs);
+  httpd_resp_set_type(request, "application/json");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(request, response);
+}
+
 esp_err_t startServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.recv_wait_timeout = 2;
@@ -530,7 +709,9 @@ esp_err_t startServer() {
   const httpd_uri_t configRoutes[] = {
     {"/config", HTTP_GET, serveConfig, nullptr},
     {"/config/scan", HTTP_GET, scanWifi, nullptr},
-    {"/config/wifi", HTTP_POST, saveWifi, nullptr}
+    {"/config/wifi", HTTP_POST, saveWifi, nullptr},
+    {"/leolvasas", HTTP_GET, serveMeterPage, nullptr},
+    {"/meres", HTTP_GET, readMeter, nullptr}
   };
   for (const auto& route : configRoutes) {
     if (error != ESP_OK) break;
