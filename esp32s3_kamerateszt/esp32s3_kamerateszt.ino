@@ -1,5 +1,4 @@
 #include <WiFi.h>
-#include "esp_wifi.h"
 #include <Preferences.h>
 #include <ArduinoOTA.h>
 #include "mbedtls/base64.h"
@@ -14,6 +13,9 @@
 #include <atomic>
 #include <cstring>
 #include "freertos/semphr.h"
+
+// Set false to use the saved router credentials on startup.
+constexpr bool directWifi = true;
 
 struct WifiSettings {
   char ssid[33];
@@ -111,10 +113,10 @@ static const char page[] = R"HTML(
 <html lang="hu">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-S3 kamerateszt v15</title>
+<title>ESP32-S3 kamerateszt v16</title>
 <h1>ESP32-S3 kamerakép</h1>
 <p><a href="/config">Wi-Fi és hálózati feltöltés</a></p>
-<p>Diagnosztika v15 · <span id="resolution">1 kép/mp</span></p>
+<p>Diagnosztika v16 · <span id="resolution">1 kép/mp</span></p>
 <p id="status" role="status">Első kép letöltése…</p>
 <img id="camera" alt="Kamerakép" hidden>
 <script>
@@ -255,6 +257,7 @@ static const char configPage[] = R"HTML(
 <h1>ESP32-CAM beállítások</h1>
 <p><a href="/">Kamerakép</a></p>
 <h2>Wi-Fi</h2>
+<p>Közvetlen módban a mentett hálózat akkor lesz aktív, ha a programban a directWifi beállítás false.</p>
 <button id="scan">Hálózatok keresése</button>
 <form id="wifi">
   <p><label>Elérhető hálózatok <select id="networks"><option value="">Indíts keresést</option></select></label></p>
@@ -556,10 +559,7 @@ void setup() {
   WiFi.setAutoReconnect(true);
 
   constexpr uint32_t wifiConnectTimeoutMs = 30000;
-  if (wifiSettings.ssid[0]) {
-    const esp_err_t protocolError =
-        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
-    Serial.printf("[Wi-Fi] 802.11b/g only: %s\n", esp_err_to_name(protocolError));
+  if (!directWifi && wifiSettings.ssid[0]) {
     const uint32_t started = millis();
     WiFi.begin(wifiSettings.ssid, wifiSettings.password);
     while (WiFi.status() != WL_CONNECTED && millis() - started < wifiConnectTimeoutMs) {
@@ -569,8 +569,8 @@ void setup() {
                   (unsigned long)(millis() - started), (int)WiFi.status());
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("[BOOT] v15 | Wi-Fi mode=STA");
+  if (!directWifi && WiFi.status() == WL_CONNECTED) {
+    Serial.println("[BOOT] v16 | Wi-Fi mode=STA");
   } else {
     // Keep station support for scans, but stop connection attempts in setup mode.
     WiFi.setAutoReconnect(false);
@@ -581,8 +581,8 @@ void setup() {
       Serial.println("[BOOT] Access point start failed.");
       return;
     }
-    Serial.printf("[BOOT] v15 | Wi-Fi mode=setup AP | SSID=ESP32-CAM-teszt | admin password: %s\n",
-                  adminPassword);
+    Serial.printf("[BOOT] v16 | Wi-Fi mode=%s | SSID=ESP32-CAM-teszt | admin password: %s\n",
+                  directWifi ? "direct AP" : "setup AP", adminPassword);
     Serial.print("Konfiguráció: http://");
     Serial.print(WiFi.softAPIP());
     Serial.println("/config");
